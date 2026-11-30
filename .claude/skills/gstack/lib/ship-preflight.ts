@@ -18,7 +18,9 @@ import { classifyDiff } from './review-depth';
 import { wtreeFingerprint } from './script-invocation';
 import { audit } from './ship-audit';
 import { changeRunRecord, openRun, readRunRecord, thisRunOwner } from './ship-run-record';
-import { bin, carryNoneLines, firstLine, flagReader, gh, git, hostedOrigin, laneConcurrency, laneLine, lanes, mappedLanes, recordCiTimeout, Report, runLanes, shipPolicy, short } from './ship-bin-common';
+import { bindPreflightLedger, endClosedRun } from './ship-run-live';
+import { resolveStateRoot } from './state-root';
+import { bin, carryNoneLines, firstLine, flagReader, gh, git, hostedOrigin, laneConcurrency, laneLine, lanes, mappedLanes, recordCiTimeout, Report, runLanes, shipPolicy, short, STEP_TIMEOUT_USAGE, pregateTimeLimit, stepBudget, stepTimeoutValid, type StepBudget } from './ship-bin-common';
 
 export const PREFLIGHT_HELP = `gstack-ship-preflight — /ship Steps 1-3 and Step 5's pregate and lanes in one call (ship/SKILL.md)
 
@@ -35,8 +37,8 @@ export const PREFLIGHT_HELP = `gstack-ship-preflight — /ship Steps 1-3 and Ste
                            (a branch that adds the lane for a file it touches); anything else is PREGATE_HEAD_POLICY_LOOSENS
       --timeout <s>        Step 5's pregate --timeout for each runner process, 1 to 3600; unset, the base .gstack/pregate.json
                            timeout_s applies, else 600 s, and a longer lane is PREGATE_INCOMPLETE
-      --step-timeout <s>   the whole Step 5 pregate's budget (every check and lane together), 1 to 86400, default 3600; at the
-                           limit it is stopped and prints PREGATE: time limit hit with the way out (push and let CI's full run carry it)
+      --step-timeout <s>   the whole Step 5 pregate's budget (every check and lane together), 1 to 86400; unset, the base
+                           .gstack/pregate.json step_timeout_s applies, else 3600 s; at the limit it is stopped and prints PREGATE: time limit hit with the way out (push and let CI's full run carry it)
   gstack-ship-preflight --tests-only --base <base> --policy-from head --simulate [--allow-repo-commands] --lane <label>=<command>...
       a dry run that proves a new ship_lanes_from mapping: which lanes the branch's own map would carry from a verified
       CI run at this tree. Every line starts SIMULATION:; no lane runs, no evidence or ledger row is written and no
@@ -63,9 +65,12 @@ const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
  * or abandoned record of another run is replaced once Steps 1-3 pass; a preflight with no --run stops on a stopped one, which it
  * could not replace. A record that already names this --run stops too: a run id is
  * one /ship run (gstack-evals#406). A --run is still opened on the checkout's lease, before the fetch, for the upgrade guard alone, and
- * one that cannot be is a STOP, never an unprotected run.
+ * one that cannot be is a STOP, never an unprotected run. An open record whose own budget ledger already closed is a finished run, so it
+ * is ended first (endClosedRun, GST-4109); one whose ledger is still open keeps blocking.
  */
 function shipRunClear(cwd: string, base: string, run: string | undefined, r: Report): boolean {
+  const ended = endClosedRun(git(cwd, ['rev-parse', '--show-toplevel']).stdout.trim(), resolveStateRoot(process.env));
+  if (ended) r.add(ended);
   const read = readRunRecord(cwd);
   const open = openRun(read);
   if (open && (open.state !== 'stopped' || !run)) {
@@ -84,6 +89,7 @@ function shipRunClear(cwd: string, base: string, run: string | undefined, r: Rep
 }
 
 function integrate(cwd: string, base: string, run: string | undefined, r: Report): boolean {
+  const began = new Date().toISOString();
   const branch = git(cwd, ['branch', '--show-current']).stdout.trim();
   r.add(`BRANCH: ${branch || '(detached)'} base=${base}`);
   if (!branch || branch === base) { r.stop(`on the base branch (${branch || 'detached HEAD'}): ship from a feature branch`); return false; }
@@ -122,7 +128,7 @@ function integrate(cwd: string, base: string, run: string | undefined, r: Report
       return false;
     }
     if (line === 'CARRY: refused (RECEIPT_CARRY_SCOPED_REVIEW)') {
-      r.next(`carry route (Step 1.4): the base edited context next to reviewed hunks: fix what the base merge broke (CHANGELOG, size caps), commit and push; then gstack-ship-receipt carry --pr ${n} --base ${base} writes the packet for that head; one fix-check reviewer reads it; gstack-pregate --allow-repo-commands, then carry again with --scoped-review <record.json> --pregate .gstack/tmp/pregate.json; a blocking finding runs Steps 2-16`);
+      r.next(`carry route (Step 1.4): the base edited context next to reviewed hunks: fix what the base merge broke (CHANGELOG, size caps), commit and push; then gstack-ship-receipt carry --pr ${n} --base ${base} writes the packet for that head; one scoped reader (not a review round) reads it; gstack-pregate --allow-repo-commands, then carry again with --scoped-review <record.json> --pregate .gstack/tmp/pregate.json; a blocking finding runs Steps 2-16`);
       return false;
     }
   } else r.add('PR: none open');
@@ -136,7 +142,7 @@ function integrate(cwd: string, base: string, run: string | undefined, r: Report
   if (!run) return true;
   const owner = thisRunOwner();
   const opened = changeRunRecord(cwd, 'preflight', run, { ...(/^[1-9]\d*$/.test(n) ? { pr: Number(n) } : {}), ...(owner ? { owner } : {}) });
-  if (opened.ok) return true;
+  if (opened.ok) { bindPreflightLedger(git(cwd, ['rev-parse', '--show-toplevel']).stdout.trim(), process.env, run, began, owner); return true; }
   r.stop(`cannot record /ship run ${run} on this checkout (${opened.why}): the base is merged, but a later full preflight could merge again under this run's reviews; check gstack-ship-run status, then rerun`);
   return false;
 }
@@ -221,10 +227,18 @@ function depsInstall(root: string): string | null {
   try { pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')); } catch { return null; }
   const has = (f: string) => fs.existsSync(path.join(root, f));
   if (!Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }).length || has('node_modules') || has('.pnp.cjs') || has('.pnp.loader.mjs') || has('.pnp.js')) return null;
-  return has('bun.lock') || has('bun.lockb') ? 'bun install --frozen-lockfile' : has('pnpm-lock.yaml') ? 'pnpm install --frozen-lockfile' : has('yarn.lock') ? 'yarn install --frozen-lockfile' : has('package-lock.json') || has('npm-shrinkwrap.json') ? 'npm ci' : 'bun install';
+  return has('bun.lock') || has('bun.lockb') ? 'bun install --frozen-lockfile' : has('pnpm-lock.yaml') ? 'pnpm install --frozen-lockfile' : has('yarn.lock') ? 'yarn install --frozen-lockfile' : has('npm-shrinkwrap.json') ? npmCi(root, 'npm-shrinkwrap.json') : has('package-lock.json') ? npmCi(root, 'package-lock.json') : 'bun install';
 }
 
-async function tests(cwd: string, base: string, list: { label: string; command: string }[], policyFrom: string, timeout: string | undefined, step: { seconds: number; source: string }, run: { concurrency: number; line: string; hold: boolean; testsOnly: boolean }, r: Report): Promise<void> {
+/** npm ci, with a note naming npm's allow-git setting when the lockfile resolves a package from git, which npm 12 refuses by default (#4815). */
+function npmCi(root: string, lock: string): string {
+  let text = '';
+  try { text = fs.readFileSync(path.join(root, lock), 'utf8'); } catch { /* plain npm ci */ }
+  if (!/"(?:resolved|version)"\s*:\s*"(?:git\+|git:\/\/|github:)/.test(text)) return 'npm ci';
+  return `npm ci (${lock} resolves a package from git, which npm 12 and later install only when npm's allow-git setting permits it: add --allow-git=all if you trust that source)`;
+}
+
+async function tests(cwd: string, base: string, list: { label: string; command: string }[], policyFrom: string, timeout: string | undefined, step: StepBudget, run: { concurrency: number; line: string; hold: boolean; testsOnly: boolean }, r: Report): Promise<void> {
   const root = git(cwd, ['rev-parse', '--show-toplevel']).stdout.trim() || cwd;
   const install = depsInstall(root);
   if (install) {
@@ -233,7 +247,7 @@ async function tests(cwd: string, base: string, list: { label: string; command: 
   }
   const pg = bin(cwd, 'gstack-pregate', ['--allow-repo-commands', '--base', base, '--policy-from', policyFrom, ...(timeout ? ['--timeout', timeout] : [])], step.seconds * 1000);
   if (pg.timedOut) {
-    r.add(`PREGATE: time limit hit (Step 5's whole pregate ran past its ${step.seconds} s budget, ${step.source}, and was stopped with exit ${pg.status ?? 'none'}; no verdict)`);
+    r.add(pregateTimeLimit("Step 5's whole pregate", step, pg, base, 'rerun --tests-only').line);
     r.stop(`the tests are longer than this step's ${step.seconds} s budget on this machine: push, let CI's full run at this tree carry them (gstack-ci-carry wait --base ${base}, then rerun --tests-only; gbrain docs/ci-event-parity.md#ship-lanes), or rerun --tests-only with --step-timeout <s> above ${step.seconds}`);
     return;
   }
@@ -325,8 +339,7 @@ export async function preflight(argv: readonly string[], cwd: string): Promise<{
   const timeout = flag('--timeout');
   if (has('--timeout') && !(timeout && /^[1-9]\d*$/.test(timeout) && Number(timeout) <= 3600)) return { text: 'gstack-ship-preflight: --timeout needs whole seconds from 1 to 3600\n', exit: 2 };
   const stepTimeout = flag('--step-timeout');
-  if (has('--step-timeout') && !(stepTimeout && /^[1-9]\d*$/.test(stepTimeout) && Number(stepTimeout) <= 86_400)) return { text: 'gstack-ship-preflight: --step-timeout needs whole seconds from 1 to 86400\n', exit: 2 };
-  const step = stepTimeout ? { seconds: Number(stepTimeout), source: '--step-timeout' } : { seconds: 3600, source: 'the default; set --step-timeout' };
+  if (has('--step-timeout') && !stepTimeoutValid(stepTimeout)) return { text: `gstack-ship-preflight: ${STEP_TIMEOUT_USAGE}\n`, exit: 2 };
   if (!base || typeof list === 'string') return { text: `gstack-ship-preflight: ${typeof list === 'string' ? list : '--base <base> is required'}\n`, exit: 2 };
   const run = flag('--run');
   if (has('--run') && !(run && RUN_ID.test(run))) return { text: 'gstack-ship-preflight: --run needs a run id: letters, digits, dot, underscore or dash, at most 128\n', exit: 2 };
@@ -337,7 +350,7 @@ export async function preflight(argv: readonly string[], cwd: string): Promise<{
   if (typeof concurrency === 'string') return { text: `gstack-ship-preflight: ${concurrency}\n`, exit: 2 };
   const r = new Report();
   if (has('--tests-only') || integrate(cwd, base, run, r)) {
-    if (list.length) await tests(cwd, base, list, policyFrom, timeout, step, { concurrency, line: `LANES: ${concurrency === 1 ? 'serial' : 'parallel'} (${mode ? '--lanes' : `${os.availableParallelism()} cores`})`, hold: !has('--run-uncarried-here'), testsOnly: has('--tests-only') }, r);
+    if (list.length) await tests(cwd, base, list, policyFrom, timeout, stepBudget(cwd, base, stepTimeout), { concurrency, line: `LANES: ${concurrency === 1 ? 'serial' : 'parallel'} (${mode ? '--lanes' : `${os.availableParallelism()} cores`})`, hold: !has('--run-uncarried-here'), testsOnly: has('--tests-only') }, r);
     else if (r.exit === 0) r.next('Step 4: confirm the test framework, then rerun with --tests-only --lane <label>=<command> per suite (Step 5)');
   }
   return { text: r.render(), exit: r.exit };

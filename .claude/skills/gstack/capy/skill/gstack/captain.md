@@ -21,16 +21,19 @@ and the Captain's drive) is the `/captain` skill and `crew/docs/captain.md` in t
   place of it, because a summary repeated unchecked is how a wrong claim reaches the owner.
 - **Scope.** An answer covers the thread and scope it was asked for. It is not a blanket approval for
   later work.
-- **Standing approvals** are the ones the Captain lists in its own rules, for example "merge when green,
-  through a merge train", "paid eval gates are pre-approved" or "a single-case flaky rerun". Cite the rule
+- **Standing approvals** are the ones the Captain lists in its own rules, for example "merge when green",
+  "paid eval gates are pre-approved" or "a single-case flaky rerun". Cite the rule
   (with its date and words) instead of asking again. gstack ships no standing approvals of its own.
 - **Always a fresh ask:**
   - a product or behaviour decision;
   - spend over a stated cap;
   - anything published outside the repository (advisories, releases, posts);
   - a change to a threshold, budget, trial count or test kind;
-  - closing someone's contribution without landing it;
+  - closing the owner's own issue or PR;
   - anything destructive or irreversible.
+- **Outside issues and PRs need no ask.** Triage each on arrival: fix a valid bug, take a plainly correct
+  small fix, close an irrelevant, invalid or incomplete one politely, saying what is missing, and ask only
+  when in doubt.
 - **Observable questions are not the person's to answer.** A question a command, a render or a measurement
   can settle locally, read-only and for free ("is the new path faster", "does the test endpoint take this
   payload", "does the test still fail") is settled by the thread: it runs the thing and reports the result.
@@ -51,7 +54,7 @@ cited standing approval).
 gstack-approvals add --ask "Spend up to \$40 on a paid eval rerun for the ship cases" \
   --words "yes go" --by "Garry (via GStack Minder)" --scope "one rerun of the 6 ship cases, cap \$40"
 gstack-approvals add --outcome standing --ask "Merge #3330 when green" \
-  --words "yes merge when green" --by "Garry, 2026-10-16 (Captain rule)" --scope "every crew PR, through a train"
+  --words "yes merge when green" --by "Garry, 2026-10-16 (Captain rule)" --scope "every crew PR"
 gstack-approvals import --autoplan <run dir> --by Garry   # after gstack-autoplan answer; idempotent
 gstack-approvals import --autoplan <run dir> --by Garry --stack b1,b2   # a stacked PR set: every branch, or none
 gstack-approvals render                                    # the ## Approvals section
@@ -109,12 +112,15 @@ For an autoplan run, open the plan with `## ELI5` (5-10 plain sentences), then w
 gstack-owner-brief render --captain --out <run dir> --captain-name "<Captain name>"
 ```
 
-It prints a header line ("Decision needed … Reply **do it** …"), the plan's `### Day one` table, `### What it won't do yet`
+It prints a header line ("Decision needed … Reply **do it** …"), the plan's `### Day one` table, what the owner asked for that
+the plan leaves out (each one also a lettered choice below; a gate missing one makes the brief not ready), `### What it won't do yet`
 and the owner's words it follows (each when the plan has it), the `### ELI5` summary (on a run whose gate
 carries `eli5`), the four plan sections (each capped, with a pointer to the plan for the rest), and "What we need from you", one lettered
 line per choice in the ask format, closed by "do it", then a `### Cost` section (spent so far, worst case, and the estimate for
 the phases `rec` can reopen). The last line, "For the relaying agent", carries the run, `gate_rev`, `rec_hash` and the exact
-`gstack-autoplan answer` command. Relay everything above that line. When the reply comes back:
+`gstack-autoplan answer` command. Relay everything above that line. A gate printing `GATE_WILL_REOPEN_REVIEW: yes` refuses to
+render (`CAPTAIN_BRIEF_WILL_REOPEN`): fold the fixes into draft 2 and `gstack-autoplan revise` first; `--allow-reopen` only for a
+real product fork. When the reply comes back:
 
 ```bash
 gstack-autoplan answer --out <run dir> --gate-rev <n> --reply rec --rec-hash <h> \
@@ -124,8 +130,9 @@ gstack-approvals import --autoplan <run dir> --by <name>
 
 A later gate that asks nothing new is answered for you with the words you recorded (`CARRIED:`, then `APPROVED:`);
 the brief says "Nothing pending. Carried forward", so import and build without a second ask. `CARRY_CHECK:` means
-one reviewer from another model family reads the unreviewed delta first (`gstack-autoplan check`). Anything
-else prints `CARRY: no (<why>)` and goes to the person as today (`docs/unattended.md#carry-forward`).
+one reviewer from another model family reads the unreviewed delta first (`gstack-autoplan check`). `UNREVIEWED:`
+means a revise at the round cap only took recommendations the person approved, so the run finished with no gate;
+rule on that note with `gstack-autoplan rule` when you accept it. Anything else prints `CARRY: no (<why>)` and goes to the person as today (`docs/unattended.md#carry-forward`).
 
 If the person answers in words ("split it into two PRs"), map the words to tokens, answer, and confirm in one
 line what you recorded ("Recorded: split into two PRs; everything else as recommended"). A named option ("B2")
@@ -136,7 +143,9 @@ autoplan gate, write the same five parts by hand.
 
 ## 4. Merge asks: the shape
 
-Every PR you send READY on, and the READY report itself, has:
+Every PR you send READY on, and the READY report itself, has the items below. In the PR body they sit in
+collapsed sections under at most three plain lines (what changed for a user, why, and anything the reader has
+to do), with Agent notes last.
 
 1. **What changed.** One to three before/after images, highest-signal first, each with a one-line caption
    (what changed and why) and a collapsed text version under it.
@@ -156,10 +165,10 @@ Every PR you send READY on, and the READY report itself, has:
 4. **Approvals.** `gstack-approvals render`.
 5. **Evidence.** Checks green at the head, gate or train results, flaky cases, and an `Unverified:` line:
    each claim you did not check yourself and why, or `none`; `Failed or skipped:` and `Also changed:` lines too.
-   A controller asks for a missing one of the three, never refuses it. You write this item; /ship does not.
+   A controller asks for a missing one of the three, never refuses it. You write this item; /gstack-ship does not.
 
 The READY report attaches the key image (Capy message attachment), so the Captain can show it inline.
-/ship does items 1-4 when `GSTACK_CAPY=1` (its `capy-pr` section). Outside Capy, the PR body is unchanged.
+/gstack-ship does items 1-4 when `GSTACK_CAPY=1` (its `capy-pr` section). Outside Capy, the PR body is unchanged.
 
 **Who watches CI.** You own your PR's checks and review until READY: hold its watch yourself and fix what
 turns red (one rerun for a flake), so a check never wakes your Captain. A Captain whose PRs bring many check,
@@ -168,17 +177,22 @@ every wake more than about five minutes after its last call rewrites its whole c
 warm price. The merge lane reports to the Captain only a landing, a decision or a blocker
 (`crew/docs/captain.md` in the gstack checkout, Roles).
 
-A token cap in a brief goes to /ship as `--token-cap <n>`. Run /ship in your own thread, never in a subagent, and
+A token cap in a brief goes to /gstack-ship as `--token-cap <n>`. Run /gstack-ship in your own thread, never in a subagent, and
 take every reading (start, notes, close) from your own jam id's `tools.thread.get`, which counts its reviewers
-too; a rerun at the same head is a new /ship run with a new run id. When /ship stops on the cap (`STOP:
+too; a rerun at the same head is a new /gstack-ship run with a new run id. When /gstack-ship stops on the cap (`STOP:
 reason=budget_exhausted`, `status=incomplete`), the lane reports the BUDGET and RECOVER lines and asks the
 owner; it never raises the cap itself. The owner's answer runs the RECOVER line with
 `--approved-by <who> --words "<their words>"`, and `gstack-approvals add` records the same words.
 
 ## 5. Asks to try a build
 
-An ask for the owner to try an app build, and any "v1 is ready" report, goes out only after the build clears
-`gstack-first-use` (`docs/first-use-check.md` in the checkout): an agent from another model family plays that exact
-build cold on the same kind of device and does the plan's first five day-one actions, with a screenshot or video of
-each. Send the text `gstack-first-use message` prints, unchanged; when it refuses, fix the build and replay instead of
-asking. Record the owner's score and words with `gstack-first-use score`, never in a PR or the repository.
+An ask for the owner to try a first version or an app build, and any "v1 is ready" report, goes out only after the
+build clears `gstack-first-use` (`docs/first-use-check.md` in the checkout): an agent from another model family follows
+the exact try-it message, step by step, on the exact delivered build from the install or invite link he will use, never a
+local copy, and finishes one real task with it, on the real target (the owner's setup, or a copy loaded with realistic data when
+a step writes; his own Mac through Aside for anything installed there) and records useful, thin, wrong or broken and one
+line per step. The message opens with the owner's quoted words and what this version does with each, names every thin
+step and every notice he'll see, and names the known defects in the build he holds now. Send the text
+`gstack-first-use message` prints, unchanged; when it refuses, fix the build or the step and replay instead of asking.
+Any report of a passing test on a build he doesn't hold yet names the build he does hold and its known defects. Record
+the owner's score and words with `gstack-first-use score`, never in a PR or the repository.
