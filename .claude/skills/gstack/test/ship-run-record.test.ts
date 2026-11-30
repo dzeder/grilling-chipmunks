@@ -1,8 +1,7 @@
 /**
  * GST-3260 PR 1: the /ship run record replaces the bare run marker. A run is open until a gstack command ends it (finish,
  * stop, gstack-skill-end, or gstack-ship-run abandon), never because a lease line aged out or another run's touch pruned
- * it (probe 002). A stopped run records only the fix-check grant for its own stop; a bare marker reads as legacy and an
- * unreadable record fails closed, and both are ended with one recorded abandon. Also: a stop binds to the head its
+ * it (probe 002). A bare marker reads as legacy and an unreadable record fails closed, and both are ended with one recorded abandon. Also: a stop binds to the head its
  * stopping row read (#4591), and the round history counts a reused run id once per head (gstack-evals#406).
  */
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
@@ -34,8 +33,8 @@ const age = (f: ShipFx, minutes: number) => {
 const run = (f: ShipFx, bin: string, args: string[]) => f.run(path.join(BIN, bin), args, CHECKOUT);
 const preflight = (f: ShipFx, id?: string) => f.run(PREFLIGHT, ['--base', 'main', ...(id ? ['--run', id] : [])], CHECKOUT);
 const head = (f: ShipFx) => f.git('rev-parse', 'HEAD').stdout.trim();
-const grant = (f: ShipFx, kind: 'extra-round' | 'fix-check', extra: string[] = [], at = head(f)) =>
-  run(f, 'gstack-approvals', ['round-grant', '--pr', '7', '--head', at, '--kind', kind, ...(kind === 'fix-check' && !extra.includes('--stop-run') ? ['--stop-run', 'ro', '--findings', 'p1/outside-voice#1'] : []), ...extra, '--reason', 'fixable blocker', '--by', CAPTAIN]);
+/** An owner ruling with no --owner-ref, which an open /ship run refuses. */
+const ruleBare = (f: ShipFx) => run(f, 'gstack-approvals', ['rule', '--finding', 'src/x.ts:1:correctness', '--head', head(f), '--reason', 'ships as a note', '--words', 'B, note it', '--by', CAPTAIN]);
 /** A review row that stopped on one open blocker, logged through gstack-review-log on the committed tree. */
 const logStoppingReview = (f: ShipFx) => {
   const start = run(f, 'gstack-review-log', ['--start', 'review']);
@@ -65,13 +64,13 @@ describe('a /ship run stays open until a gstack command ends it (GST-3260)', () 
     expect(run(f, 'gstack-ship-run', ['status']).stdout).toMatch(/^RUN_STATE: run=r1 state=open beat_age=180m /m);
   });
 
-  // Value: protects=a bare marker an older gstack left (a run that died) refuses grants with its state and the way out, and one
-  //   recorded abandon ends it, with a mark in the PR body; fails_when=the refusal says nothing about how to end the run, or
-  //   only rm clears it; seam=gstack-approvals round-grant, gstack-ship-run abandon, gstack-ship-receipt abandoned
-  test('a stale bare marker reads legacy: grants refuse with the abandon command, and abandon ends it at any age', () => {
+  // Value: protects=a bare marker an older gstack left (a run that died) refuses an unrelayed ruling with its state, and one
+  //   recorded abandon ends it, with a mark in the PR body; fails_when=the marker never ends, or only rm clears it;
+  //   seam=gstack-approvals rule, gstack-ship-run abandon, gstack-ship-receipt abandoned
+  test('a stale bare marker reads legacy: an unrelayed ruling refuses, and abandon ends it at any age', () => {
     const f = fx();
     fs.writeFileSync(recordFile(f), 'ship-stale-1\n');
-    const refused = grant(f, 'extra-round');
+    const refused = ruleBare(f);
     expect(refused.status).toBe(2);
     expect(refused.stderr).toContain('/ship run ship-stale-1 is open on this checkout (state legacy, beat_age unknown;');
     expect(refused.stderr).toContain('gstack-ship-run abandon --run ship-stale-1 --by <lane or Captain> --reason "<one line>"');
@@ -83,54 +82,14 @@ describe('a /ship run stays open until a gstack command ends it (GST-3260)', () 
     expect(record(f)).toMatchObject({ v: 1, run: 'ship-stale-1', state: 'abandoned', ended_by: CAPTAIN, reason: 'the run died before finish' });
     expect(receiptRuns(fs.readFileSync(body, 'utf8'))).toEqual([expect.objectContaining({ mark: 'abandoned', run: 'ship-stale-1', by: CAPTAIN, reason: 'the run died before finish' })]);
     expect(prReviewHistory(fs.readFileSync(body, 'utf8')).rounds).toBe(0);
-    const ok = grant(f, 'extra-round');
+    const ok = ruleBare(f);
     expect(ok.status, ok.stderr).toBe(0);
     const again = run(f, 'gstack-ship-run', ['abandon', '--run', 'ship-stale-1', '--by', CAPTAIN, '--reason', 'twice']);
     expect(again.status).toBe(3);
     expect(again.stderr).toContain('(SHIP_RUN_ABANDON_REFUSED;');
   });
 
-  // Value: protects=decision C, a stopped run records the fix-check grant its stop's NEXT line names and nothing else; fails_when=
-  //   the stopped run refuses its own grant (the bare marker reads open) or grants itself an extra round; seam=gstack-ship-receipt
-  //   stop, gstack-approvals round-grant
-  test('a stopped record allows its own stop\'s fix-check grant and refuses an extra round', () => {
-    const f = fx({ 'src/x.ts': 'export const x = 1;\n' }, { 'src/x.ts': 'export const x = 2;\n' });
-    expect(preflight(f, 'ro').status).toBe(0);
-    const s = head(f);
-    logStoppingReview(f);
-    const body = path.join(f.root, 'body.md');
-    fs.writeFileSync(body, 'Fixes a thing.\n');
-    const stop = run(f, 'gstack-ship-receipt', ['stop', '--body', body, '--pr', '7', '--run', 'ro', '--since', '2000-01-01T00:00:00Z']);
-    expect(stop.status, stop.stderr).toBe(0);
-    expect(record(f)).toMatchObject({ run: 'ro', state: 'stopped', stop: { head: s, tree: f.git('rev-parse', 'HEAD^{tree}').stdout.trim() } });
-    const extra = grant(f, 'extra-round');
-    expect(extra.status).toBe(2);
-    expect(extra.stderr).toContain('/ship run ro is open on this checkout (state stopped, beat_age 0m;');
-    expect(extra.stderr).toContain(`a stopped run records only the fix-check grant for its own stop (--kind fix-check --stop-run ro --head ${s})`);
-    expect(grant(f, 'fix-check', ['--stop-run', 'other', '--findings', 'p1/outside-voice#1']).status).toBe(2);
-    expect(grant(f, 'fix-check', [], f.git('rev-parse', 'HEAD~1').stdout.trim()).status).toBe(2);
-    const own = grant(f, 'fix-check');
-    expect(own.status, own.stderr).toBe(0);
-  });
 
-  // Value: protects=the own-stop exemption buys one fix round per run: once the run claimed it, a later stop needs the lane's
-  //   relayed grant; fails_when=a run loops stop, self-grant, claim past R51's cap; seam=gstack-approvals round-grant, run record claim
-  test('a stopped run grants itself one fix round: after its claim, another stop needs a relayed grant', () => {
-    const f = fx({ 'src/x.ts': 'export const x = 1;\n' }, { 'src/x.ts': 'export const x = 2;\n' });
-    expect(preflight(f, 'ro').status).toBe(0);
-    const s = head(f);
-    logStoppingReview(f);
-    const body = path.join(f.root, 'body.md');
-    fs.writeFileSync(body, 'Fixes a thing.\n');
-    expect(run(f, 'gstack-ship-receipt', ['stop', '--body', body, '--pr', '7', '--run', 'ro', '--since', '2000-01-01T00:00:00Z']).status).toBe(0);
-    const g = /APPROVAL_RECORDED: (a-[0-9a-f]{12})/.exec(grant(f, 'fix-check').stdout)?.[1];
-    expect(g).toBeDefined();
-    expect(run(f, 'gstack-ship-receipt', ['claim', '--body', body, '--run', 'ro', '--grant', g!]).status).toBe(0);
-    fs.writeFileSync(recordFile(f), JSON.stringify({ ...record(f), state: 'stopped' }) + '\n');
-    const again = grant(f, 'fix-check', [], s);
-    expect(again.status).toBe(2);
-    expect(again.stderr).toContain("this run already spent its own stop's fix-check grant (" + g + ')');
-  });
 
   // Value: protects=a stopped record of another run is replaced by a new --run, while a preflight with no --run stops on it;
   //   fails_when=a bare preflight merges the base under the stopped run's stop head; seam=lib/ship-preflight.ts shipRunClear
@@ -150,9 +109,9 @@ describe('a /ship run stays open until a gstack command ends it (GST-3260)', () 
     expect(record(f)).toMatchObject({ run: 'r2', state: 'open' });
   });
 
-  // Value: protects=stop and claim upgrade a bare marker that names their run, and claim writes the grant it spends into the record;
-  //   fails_when=a legacy marker stays bare after stop, or the claim lives only in the PR body; seam=gstack-ship-receipt stop/claim
-  test('stop and claim upgrade a legacy marker naming their run; claim records the grant and reopens the run', () => {
+  // Value: protects=stop upgrades a bare marker that names its run; fails_when=a legacy marker stays bare after stop;
+  //   seam=gstack-ship-receipt stop
+  test('stop upgrades a legacy marker naming its run', () => {
     const f = fx({ 'src/x.ts': 'export const x = 1;\n' }, { 'src/x.ts': 'export const x = 2;\n' });
     const s = head(f);
     fs.writeFileSync(recordFile(f), 'ro\n');
@@ -161,16 +120,11 @@ describe('a /ship run stays open until a gstack command ends it (GST-3260)', () 
     fs.writeFileSync(body, 'Fixes a thing.\n');
     expect(run(f, 'gstack-ship-receipt', ['stop', '--body', body, '--pr', '7', '--run', 'ro', '--since', '2000-01-01T00:00:00Z']).status).toBe(0);
     expect(record(f)).toMatchObject({ v: 1, run: 'ro', state: 'stopped', stop: { head: s } });
-    const g = /APPROVAL_RECORDED: (a-[0-9a-f]{12})/.exec(grant(f, 'fix-check').stdout)?.[1];
-    expect(g).toBeDefined();
-    const claim = run(f, 'gstack-ship-receipt', ['claim', '--body', body, '--run', 'ro', '--grant', g!]);
-    expect(claim.status, claim.stderr).toBe(0);
-    expect(record(f)).toMatchObject({ run: 'ro', state: 'open', stop: { head: s }, claim: { grant: g, stop_run: 'ro', stop_head: s, findings: ['p1/outside-voice#1'] } });
   });
 
-  // Value: protects=an unreadable record fails closed (preflight and grants refuse) and one abandon naming its digest ends it;
+  // Value: protects=an unreadable record fails closed (preflight and unrelayed rulings refuse) and one abandon naming its digest ends it;
   //   fails_when=a corrupt record reads as no run; seam=lib/ship-run-record.ts readRunRecord, gstack-ship-run
-  test('an unreadable record stops preflight and grants; abandon --run unknown takes only its digest', () => {
+  test('an unreadable record stops preflight and rulings; abandon --run unknown takes only its digest', () => {
     const f = fx();
     fs.writeFileSync(recordFile(f), '{"v":1,"run":\n');
     f.advanceBase({ 'docs/new.md': '# new\n' });
@@ -178,7 +132,7 @@ describe('a /ship run stays open until a gstack command ends it (GST-3260)', () 
     expect(pre.status).toBe(3);
     expect(pre.stdout).toContain('STOP: /ship run unknown is open on this checkout and past its preflight (');
     expect(pre.stdout).toContain('state unreadable');
-    expect(grant(f, 'extra-round').stderr).toContain('state unreadable');
+    expect(ruleBare(f).stderr).toContain('state unreadable');
     const status = run(f, 'gstack-ship-run', ['status']);
     expect(status.status).toBe(1);
     expect(status.stderr).toContain('(SHIP_RUN_RECORD_UNREADABLE;');
@@ -352,5 +306,175 @@ describe('the round history counts a reused run id once per head (gstack-evals#4
     expect(prReviewHistory(body)).toMatchObject({ rounds: 3, runs: 3, heads: 3 });
     const sameHead = [runStub({ head: 'd'.repeat(40), run: 'ship-406', status: 'started', loop }), receipt('d'.repeat(40))].reduce((b, e) => placeRunEntry(b, e), 'Fixes a thing.\n');
     expect(prReviewHistory(sameHead)).toMatchObject({ rounds: 1, heads: 1 });
+  });
+});
+
+describe('a stop before any PR fails when nothing records it (#4826 review)', () => {
+  // Value: protects=a pre-PR stop exits 0 and prints STOP_RECORD only when the run record took it, and a valueless --pr
+  //   is a usage error rather than a silent pre-PR stop; fails_when=a refused run-record write or a bare --pr reads as
+  //   recorded; seam=gstack-ship-receipt stop
+  test('the own run records it; another run\'s record and a bare --pr refuse with no STOP_RECORD', () => {
+    const f = fx({ 'src/x.ts': 'export const x = 1;\n' }, { 'src/x.ts': 'export const x = 2;\n' });
+    expect(preflight(f, 'rx').status).toBe(0);
+    logStoppingReview(f);
+    const since = ['--since', '2000-01-01T00:00:00Z'];
+    const other = run(f, 'gstack-ship-receipt', ['stop', '--run', 'ro', ...since]);
+    expect(other.status, other.stdout).toBe(1);
+    expect(other.stdout).not.toContain('STOP_RECORD:');
+    expect(other.stderr).toContain("the record is run rx's, not ro's");
+    expect(record(f)).toMatchObject({ run: 'rx', state: 'open' });
+    for (const args of [['--pr'], ['--pr', '--run', 'rx'], ['--body']]) {
+      const bare = run(f, 'gstack-ship-receipt', ['stop', ...since, '--run', 'rx', ...args]);
+      expect(bare.status, args.join(' ')).toBe(2);
+      expect(bare.stdout).not.toContain('STOP_RECORD:');
+    }
+    expect(record(f)).toMatchObject({ run: 'rx', state: 'open' });
+    const own = run(f, 'gstack-ship-receipt', ['stop', '--run', 'rx', ...since]);
+    expect(own.status, own.stderr).toBe(0);
+    expect(own.stdout).toContain('STOP_RECORD: run=rx head=' + head(f));
+    expect(own.stdout).toContain(' pr=none');
+    expect(record(f)).toMatchObject({ run: 'rx', state: 'stopped', stop: { head: head(f) } });
+  });
+});
+
+describe('a finished run no longer blocks the next /ship, and abandon never hints a mark that refuses (GST-4109)', () => {
+  const BUDGET = (f: ShipFx, args: string[]) => run(f, 'gstack-ship-budget', args);
+  const startBudget = (f: ShipFx, name: string) => {
+    const rec = path.join(f.root, `${name}.md`);
+    fs.writeFileSync(rec, '# /ship record\n\n## Next steps\n- Step 1\n');
+    const s = BUDGET(f, ['start', '--record', rec, '--mode', 'observe', '--reading', '1000', '--credits', '1']);
+    expect(s.status, s.stdout + s.stderr).toBe(0);
+    return rec;
+  };
+
+  // Value: protects=a /ship that finished (its ledger closed at Step 22) ends its own open run record, and a record an older gstack left open
+  //   behind a closed ledger is ended by the next preflight, while a run whose ledger is still open keeps blocking; fails_when=a finished
+  //   run blocks the next /ship until someone abandons it by hand (GSKI-1 #7), or a live run's record is ended;
+  //   why_new=no test ran the budget close against the run record; seam=gstack-ship-budget close, lib/ship-preflight.ts shipRunClear;
+  //   no_claim=a run that never reaches close, which stop, skill-end or abandon end as before
+  test('close ends its own open record; preflight ends one an older close left; an unclosed run still blocks', () => {
+    const f = fx();
+    const rec = startBudget(f, 'r1');
+    expect(preflight(f, 'r1').status).toBe(0);
+    expect(BUDGET(f, ['note', '--record', rec, '--step', '9', '--reading', '1500', '--credits', '1']).status).toBe(0);
+    const closed = BUDGET(f, ['close', '--record', rec, '--reading', '2000', '--credits', '2']);
+    expect(closed.status, closed.stdout + closed.stderr).toBe(0);
+    expect(closed.stdout).toMatch(/^RUN_ENDED: run=r1 state=finished ended_by=gstack-ship-budget close \(its budget ledger ship-\S+ closed at /m);
+    expect(record(f)).toMatchObject({ run: 'r1', state: 'finished', ended_by: 'gstack-ship-budget close' });
+    fs.writeFileSync(recordFile(f), JSON.stringify({ ...record(f), state: 'open', ended_by: undefined }) + '\n');
+    f.advanceBase({ 'docs/new.md': '# new\n' });
+    startBudget(f, 'r2');
+    const next = preflight(f, 'r2');
+    expect(next.status, next.stdout).toBe(0);
+    expect(next.stdout).toMatch(/^RUN_ENDED: run=r1 state=finished /m);
+    expect(record(f)).toMatchObject({ run: 'r2', state: 'open' });
+    f.advanceBase({ 'docs/other.md': '# other\n' });
+    startBudget(f, 'r3');
+    const live = preflight(f, 'r3');
+    expect(live.status).toBe(3);
+    expect(live.stdout).toContain('STOP: /ship run r2 is open on this checkout and past its preflight (');
+    expect(record(f)).toMatchObject({ run: 'r2', state: 'open' });
+  });
+
+  // Value: protects=abandon of an unreadable record with an open PR ends with no PR mark and no hint, and a mark the PR refuses prints why
+  //   with no rerun hint; fails_when=abandon --run unknown, or a run the PR body never recorded, prints a gstack-ship-receipt abandoned
+  //   command that refuses the same way (GSTA-891); why_new=only the no-PR case was driven; seam=bin/gstack-ship-run, a gh stub;
+  //   no_claim=gh failures, which keep the add-the-entry hint since a rerun can pass once gh works
+  test('abandon --run unknown with an open PR skips the mark; a refused mark prints no looping hint', () => {
+    const f = fx();
+    fs.writeFileSync(recordFile(f), '{"v":1,"run":\n');
+    const sha = /sha256=([0-9a-f]{64})/.exec(run(f, 'gstack-ship-run', ['status']).stdout)![1]!;
+    const unknown = run(f, 'gstack-ship-run', ['abandon', '--run', 'unknown', '--sha256', sha, '--pr', '7', '--by', CAPTAIN, '--reason', 'corrupt record']);
+    expect(unknown.status, unknown.stderr).toBe(0);
+    expect(unknown.stdout).toContain("RUN_ABANDON_PR: skipped (an unreadable record names no run, so PR #7's body has no entry to mark)");
+    expect(unknown.stdout).not.toContain('gstack-ship-receipt abandoned --pr');
+    const g = fx();
+    expect(preflight(g, 'r1').status).toBe(0);
+    age(g, 61);
+    const view = JSON.stringify({ body: 'A change.', headRefName: 'feat', headRepository: { name: 'fx' }, headRepositoryOwner: { login: 'fx' }, state: 'OPEN' });
+    g.gh(`if [ "$1" = pr ] && [ "$2" = view ]; then printf '%s\\n' '${view}'; exit 0; fi; exit 0`);
+    const named = run(g, 'gstack-ship-run', ['abandon', '--run', 'r1', '--pr', '7', '--by', CAPTAIN, '--reason', 'stopped answering']);
+    expect(named.status, named.stderr).toBe(0);
+    expect(named.stdout).toContain("RUN_ABANDON_PR: not recorded (gstack-ship-receipt abandoned: PR #7's body records no entry for run r1");
+    expect(named.stdout).toContain('no mark is needed');
+    expect(named.stdout).not.toContain('add the entry with');
+    expect(record(g)).toMatchObject({ run: 'r1', state: 'abandoned' });
+  });
+  // Value: protects=preflight never ends a live run that wrote no ledger of its own after an earlier run's ledger closed; fails_when=endClosedRun takes the earlier closed ledger as the later record's owner and marks a live run finished (state-machines, ship-1-p1);
+  //   why_new=the case above always started a ledger per run; seam=an unmetered start; no_claim=two ledgers created in the same millisecond
+  test('a later run with no ledger is never ended by an earlier closed ledger', () => {
+    const f = fx();
+    const rec = startBudget(f, 'r1');
+    expect(preflight(f, 'r1').status).toBe(0);
+    expect(BUDGET(f, ['close', '--record', rec, '--reading', '2000', '--credits', '2']).status).toBe(0);
+    f.advanceBase({ 'docs/a.md': 'a\n' });
+    const bare = path.join(f.root, 'r2.md');
+    fs.writeFileSync(bare, '# /ship record\n');
+    expect(BUDGET(f, ['start', '--record', bare]).stdout).toContain('BUDGET: unmetered');
+    expect(preflight(f, 'r2').status).toBe(0);
+    f.advanceBase({ 'docs/b.md': 'b\n' });
+    const r3 = preflight(f, 'r3');
+    expect(r3.status).toBe(3);
+    expect(r3.stdout).not.toContain('RUN_ENDED:');
+    expect(record(f)).toMatchObject({ run: 'r2', state: 'open' });
+  });
+
+  // Value: protects=a late close of an earlier run's ledger never ends a later run that opened its record without a ledger; fails_when=endClosedRun takes the earlier ledger, which closed after the later record opened, as that record's owner and marks the live run finished (outside-voice, ship-1-p2);
+  //   why_new=the case above closed before the later run opened; seam=an unmetered start; no_claim=a ledger that keeps noting for another run
+  test("an earlier run's late close never ends a later unmetered run", () => {
+    const f = fx();
+    const rec = startBudget(f, 'r1');
+    expect(preflight(f, 'r1').status).toBe(0);
+    const ledger = /ledger=(\S+)/.exec(fs.readFileSync(rec, 'utf8'))![1]!;
+    const l = JSON.parse(fs.readFileSync(ledger, 'utf8'));
+    const back = (iso: string) => new Date(Date.parse(iso) - 30 * 60_000).toISOString();
+    fs.writeFileSync(ledger, JSON.stringify({ ...l, created_at: back(l.created_at), reservations: l.reservations.map((x: { at: string }) => ({ ...x, at: back(x.at) })) }, null, 2));
+    fs.writeFileSync(recordFile(f), JSON.stringify({ ...record(f), state: 'abandoned' }) + '\n');
+    f.advanceBase({ 'docs/a.md': 'a\n' });
+    expect(preflight(f, 'r2').status).toBe(0);
+    const late = BUDGET(f, ['close', '--record', rec, '--reading', '2000', '--credits', '2']);
+    expect(late.status, late.stdout + late.stderr).toBe(0);
+    expect(late.stdout).not.toContain('RUN_ENDED:');
+    expect(record(f)).toMatchObject({ run: 'r2', state: 'open' });
+  });
+
+  // Value: protects=a start after the record's /ship passed preflight and ended is a new /ship, even within 5 minutes and with no note, while a rerun inside the open run re-attaches; fails_when=a quick second /ship re-attaches the ended run's ledger and its baseline (outside-voice, ship-1-p2), or a rerun of start mid-run splits the run;
+  //   why_new=the cases in ship-budget.test.ts never ran a preflight; seam=the run record's state; no_claim=a preflight with no budget start
+  test('start re-attaches inside an open run and supersedes once that run ended', () => {
+    const f = fx();
+    const rec = startBudget(f, 'r1');
+    expect(preflight(f, 'r1').status).toBe(0);
+    const again = BUDGET(f, ['start', '--record', rec, '--mode', 'observe', '--reading', '1100', '--credits', '1']);
+    expect(again.status, again.stdout + again.stderr).toBe(0);
+    expect(again.stdout).not.toContain('SUPERSEDED:');
+    fs.writeFileSync(recordFile(f), JSON.stringify({ ...record(f), state: 'finished' }) + '\n');
+    const next = BUDGET(f, ['start', '--record', rec, '--mode', 'observe', '--reading', '1200', '--credits', '1']);
+    expect(next.status, next.stdout + next.stderr).toBe(0);
+    expect(next.stdout).toMatch(/^SUPERSEDED: run \S+ on this record belongs to \/ship run r1, which passed preflight and is finished and stays as it was; /m);
+  });
+
+  // Value: protects=preflight binds the ledger its /ship started to that run id, and close ends only the record of the run its ledger is bound to,
+  //   so an earlier run's late close never ends a later unmetered run, even one that opened within 5 minutes; fails_when=endClosedRun takes the
+  //   earlier ledger as the later record's owner by timing (it started within 5 minutes, or noted after the record opened) and marks the live run
+  //   finished (GSTA-892 ruled note at lib/ship-run-live.ts:56); why_new=the late-close case above backdated the earlier ledger past the window;
+  //   seam=an unmetered start; no_claim=a ledger bound by an older gstack, which never ends a record (skill-end, stop or abandon do)
+  test("preflight binds its run's ledger, and an earlier run's late close never ends a later run opened right after it", () => {
+    const f = fx();
+    const rec = startBudget(f, 'r1');
+    expect(preflight(f, 'r1').status).toBe(0);
+    const ledger = /ledger=(\S+)/.exec(fs.readFileSync(rec, 'utf8'))![1]!;
+    expect(JSON.parse(fs.readFileSync(ledger, 'utf8')).ship_run).toBe('r1');
+    fs.writeFileSync(recordFile(f), JSON.stringify({ ...record(f), state: 'abandoned' }) + '\n');
+    f.advanceBase({ 'docs/a.md': 'a\n' });
+    const bare = path.join(f.root, 'r2.md');
+    fs.writeFileSync(bare, '# /ship record\n');
+    expect(BUDGET(f, ['start', '--record', bare]).stdout).toContain('BUDGET: unmetered');
+    expect(preflight(f, 'r2').status).toBe(0);
+    expect(JSON.parse(fs.readFileSync(ledger, 'utf8')).ship_run).toBe('r1');
+    expect(BUDGET(f, ['note', '--record', rec, '--step', '9', '--reading', '1500', '--credits', '1']).status).toBe(0);
+    const late = BUDGET(f, ['close', '--record', rec, '--reading', '2000', '--credits', '2']);
+    expect(late.status, late.stdout + late.stderr).toBe(0);
+    expect(late.stdout).not.toContain('RUN_ENDED:');
+    expect(record(f)).toMatchObject({ run: 'r2', state: 'open' });
   });
 });
