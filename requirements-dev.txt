@@ -77,7 +77,7 @@ pydantic>=2.14.4
 simple-salesforce>=1.12.11
 
 # AWS
-boto3>=1.44.10
+boto3>=1.44.16
 
 # Documents
 python-docx>=1.2.0
