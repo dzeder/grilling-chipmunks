@@ -42,7 +42,7 @@ pip-tools==7.7.0
     # via sf-skills (pyproject.toml)
 platformdirs==4.12.4
     # via black
-pluggy==1.6.0
+pluggy==1.7.0
     # via
     #   pytest
     #   pytest-cov
@@ -71,7 +71,7 @@ wheel==0.48.0
 # --- Additional dependencies from v2 framework ---
 # AI
 anthropic>=0.122.0
-pydantic>=2.14.3
+pydantic>=2.14.4
 
 # Salesforce
 simple-salesforce>=1.12.11
