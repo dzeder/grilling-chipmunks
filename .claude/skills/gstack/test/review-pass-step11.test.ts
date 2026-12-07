@@ -28,7 +28,8 @@ describe('Capy pass program (fake host, real bins)', () => {
     expect(voices.indexOf('REVIEW_LOG_START: adversarial-review')).toBeLessThan(voices.indexOf('DISPATCHED:'));
     expect(voices).toContain('NEXT: judge the voices');
     const m = JSON.parse(fs.readFileSync(path.join(out, 'pass-manifest.json'), 'utf8'));
-    expect(Object.keys(m.log_starts ?? {}).sort()).toEqual(['pass:review', 'voices:adversarial-review']);
+    expect(voices).toMatch(/REVIEW_LOG_START: adversarial-review #2 token=\S+/);
+    expect(Object.keys(m.log_starts ?? {}).sort()).toEqual(['pass:review', 'voices:adversarial-review', 'voices:adversarial-review#2']);
   }, 240_000);
 
   // Value: protects=Step 11 on its own --out (the head moved after a fix round) renders and sends only the voices, so its ledger verifies clean; fails_when=pass renders the plan's first and specialists stages for a voices-only program, leaving BRIEF specialist-batched NOT_SENT in the ledger;
@@ -75,7 +76,7 @@ describe('Capy pass program (fake host, real bins)', () => {
     expect(h.creates.find(c => c.title === 'ship x7p1 adversarial-native')!.model).toEqual(models['adversarial-native']);
   }, 240_000);
 
-  // Value: protects=Step 11's outside voice is never the native voice's or the lane's model family; fails_when=the STOP checks only that some model was given (lib/capy-review-pass.js before GSTA-167 PR B), so a Claude outside voice beside a Claude native voice runs as "outside";
+  // Value: protects=Step 11's outside voice is never the native voice's or the lane's model family; fails_when=the STOP checks only that some model was given (lib/capy-review-pass.js before GSTA-167 PR B), so a Claude outside voice beside a Claude native voice runs as "outside", or an alias prefix collect reads as the same family (particle/ is deepseek) runs and is then refused at collect (Step 11 outside-voice#3 on #4886);
   //   why_new=GSTA-167 plan R2 (autoplan-20261031135232); seam=none; no_claim=which family pairs find more
   test('a same-family explicit outside voice STOPs before either voice is created', async () => {
     const { dir, env } = repo();
@@ -86,6 +87,8 @@ describe('Capy pass program (fake host, real bins)', () => {
       .toContain("STOP: the outside voice anthropic/claude-sonnet-5-5 is the anthropic family, the same as the lane model; Step 11 needs input.models['outside-voice'] from another family");
     expect(await runPass(h, { ...base, stage: 'voices', models: { 'outside-voice': { model_id: 'openai/gpt-6.2-sol', reasoning_mode: 'medium' }, 'adversarial-native': { model_id: 'openai/gpt-6-astra', reasoning_mode: 'high' } } }))
       .toContain('STOP: the outside voice openai/gpt-6.2-sol is the openai family, the same as the native voice');
+    expect(await runPass(h, { ...base, stage: 'voices', laneModel: 'deepseek/deepseek-v4-pro', models: { 'outside-voice': { model_id: 'particle/particle-1' }, 'adversarial-native': { model_id: 'deepseek/deepseek-v4-pro' } } }))
+      .toContain('STOP: the outside voice particle/particle-1 is the deepseek family, the same as the native voice');
     expect(h.creates.some(c => /^ship x14p1 (adversarial-native|outside-voice)$/.test(c.title))).toBe(false);
   }, 240_000);
 
@@ -196,4 +199,28 @@ describe('Capy pass program (fake host, real bins)', () => {
     expect(over.shas).toEqual(named.shas);
     for (const t of Object.keys(named.models)) if (t !== 'ship x17p1 outside-voice') expect(over.models[t]).toEqual(named.models[t]);
   }, 300_000);
+
+  // Value: protects=the Capy pass hands collect who read the outside voice, so its record proves a second family; fails_when=lib/capy-review-pass.js
+  //   collects the outside voice without --outside-model, --outside-provider or --native-model, and verify records a cross-family read as
+  //   unavailable (read-only review note on #4886); seam=lib/capy-review-pass.js voiceArgs; no_claim=the Codex CLI route
+  test('Step 11 collects the outside voice with its model, provider and the lane model, and verify records a completed cross-family read', async () => {
+    const { dir, env } = repo();
+    const out = path.join(dir, '.state/run/p1');
+    const h = host(dir, env);
+    const commands: string[] = [];
+    const bash = h.tools.capy.bash;
+    h.tools.capy.bash = async (a: { command: string }) => { commands.push(a.command); return bash(a); };
+    const base = { base: 'main', out, pass: 'x20s11', planFlags: ['--depth-floor', 'full'] };
+    expect(await runPass(h, { ...base, stage: 'voices', models: { 'outside-voice': { model_id: 'openai/gpt-6.2-sol' } } })).toContain('NEXT: judge the voices');
+    const collect = commands.filter(c => / collect /.test(c) && /--role 'outside-voice'|--role outside-voice/.test(c));
+    expect(collect.length).toBe(1);
+    expect(collect[0]).toContain(" --outside-model 'openai/gpt-6.2-sol' --outside-provider host-subagent --native-model 'anthropic/claude-opus-5-5'");
+    const m = JSON.parse(fs.readFileSync(path.join(out, 'pass-manifest.json'), 'utf8')) as Manifest;
+    const ledger = fs.readFileSync(m.ledger, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    expect(ledger.filter(e => e.event === 'output' && e.reader === 'outside-voice').map(e => e.outside))
+      .toEqual([{ provider: 'host-subagent', model: 'openai/gpt-6.2-sol', family: 'openai', native_model: 'anthropic/claude-opus-5-5', native_family: 'anthropic' }]);
+    expect(bin(dir, env, ['judge', '--ledger', m.ledger, '--merged', m.merged, '--judged', path.join(out, 'judged.jsonl')]).status).toBe(0);
+    const v = bin(dir, env, ['verify', '--ledger', m.ledger]);
+    expect([v.status, v.stdout]).toEqual([0, expect.stringContaining('OUTSIDE_VOICE_RECORD: {"status":"completed","provider":"host-subagent","model":"openai/gpt-6.2-sol","family":"openai","native_family":"anthropic"}')]);
+  }, 240_000);
 });

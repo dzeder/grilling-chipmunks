@@ -47,10 +47,10 @@ fi`;
 /** Caller-owned workflow role. Only enumerated plan-review generators pass it; everything else stays no-role. */
 export type OutsideRole = 'plan-review';
 
-export function outsideVoicePreflight(ctx: TemplateContext, opts: { disabledBehavior: 'skip-all' | 'codex-only' | 'opt-in'; nativeReview?: boolean; role?: OutsideRole; nativeDispatched?: boolean }): string {
+export function outsideVoicePreflight(ctx: TemplateContext, opts: { disabledBehavior: 'skip-all' | 'codex-only' | 'opt-in'; nativeReview?: boolean; role?: OutsideRole; nativeDispatched?: boolean; nativePassName?: string; nativeInlineSmallLowRisk?: boolean }): string {
   const v = outsideVoiceFor(ctx);
   if (v.id === 'codex' && (opts.disabledBehavior === 'codex-only' || (opts.disabledBehavior === 'skip-all' && !opts.role))) {
-    let preflight = outsideVoiceLabels(ctx, codexPreflight({ disabledBehavior: opts.disabledBehavior, nativeReview: opts.nativeReview, role: !!opts.role, nativeDispatched: opts.nativeDispatched }))
+    let preflight = outsideVoiceLabels(ctx, codexPreflight({ disabledBehavior: opts.disabledBehavior, nativeReview: opts.nativeReview, role: !!opts.role, nativeDispatched: opts.nativeDispatched, nativePassName: opts.nativePassName, nativeInlineSmallLowRisk: opts.nativeInlineSmallLowRisk }))
       .replace('```bash\n', `\`\`\`bash\n${runtimeRootPrelude(ctx)}\n`);
     if (['plan-eng-review', 'plan-ceo-review'].includes(ctx.skillName)) {
       preflight = preflight.replace("follow the workflow's native-review instructions below",
@@ -99,6 +99,8 @@ export interface OutsideCommandOptions {
   nativeAlreadyRequired?: boolean | 'dispatched';
   /** Resolve the plan-review policy once in the invocation shell and bind it through probe and dispatch. */
   role?: OutsideRole;
+  /** /gstack-ship's dispatched voices: Codex's closing OUTSIDE_STATUS line names model= and family=, which collect needs to prove a second family (GST-4140). */
+  provenance?: boolean;
 }
 
 /** One self-contained shell body. No shell functions/variables survive between blocks. */
@@ -111,6 +113,8 @@ export function outsideVoiceCommand(ctx: TemplateContext, opts: OutsideCommandOp
   // Every other gate lets run-with-timeout resolve GSTACK_CODEX_EFFORT, then codex_effort, then this default.
   const effort = opts.reasoningEffort ?? 'high';
   const pinnedEffort = opts.gate === 'spec';
+  const provenance = v.id === 'codex' && opts.provenance;
+  const status = (s: string) => provenance ? `"OUTSIDE_STATUS: ${s} provider=${v.id} host=${ctx.host} $_OUTSIDE_ID"` : `'OUTSIDE_STATUS: ${s} provider=${v.id} host=${ctx.host}'`;
   const effortFlag = pinnedEffort ? ` -c 'model_reasoning_effort="${effort}"'` : '';
   const codex = `codex exec - -C "$_REPO_ROOT" -s "${CODEX_SANDBOX_REF}" ${CODEX_MODEL_CONFIG_FLAG}${effortFlag} ${CODEX_WEB_SEARCH_FLAG} --json -o "$_OUTSIDE_TMP/text" <"$_OUTSIDE_INPUT"`;
   const invocation = v.id === 'codex'
@@ -144,12 +148,12 @@ fi` : ''}
 cat "$_OUTSIDE_TMP/stderr" >&2 || { [ "$_OUTSIDE_EXIT" -ne 0 ] || _OUTSIDE_EXIT=1; }
 _OUTSIDE_RC=0
 bun --no-env-file --config=/dev/null "${root}/lib/outside-review-result.ts" --label '${v.label} outside review' --exit "$_OUTSIDE_EXIT" --stderr "$_OUTSIDE_TMP/stderr" ${v.id === 'codex' ? '--events "$_OUTSIDE_TMP/events" ' : ''}${opts.purpose === 'design-direction' ? 'proposal' : opts.gate ?? 'review'} "$_OUTSIDE_TMP/text" || _OUTSIDE_RC=$?
-${v.id === 'claude-code' ? '[ "$_OUTSIDE_RC" -eq 1 ] || cat "$_OUTSIDE_TMP/text" || exit 1\n' : ''}case "$_OUTSIDE_RC" in
+${v.id === 'claude-code' ? '[ "$_OUTSIDE_RC" -eq 1 ] || cat "$_OUTSIDE_TMP/text" || exit 1\n' : ''}${provenance ? `_OUTSIDE_ID="model=$_CODEX_SEL family=$("${bin}/gstack-outside-voice" family "$_CODEX_SEL" 2>/dev/null || echo unknown)"\n` : ''}case "$_OUTSIDE_RC" in
   0|3) ;;
-  4) echo 'OUTSIDE_STATUS: unverified provider=${v.id} host=${ctx.host}'; exit 4 ;;
+  4) echo ${status('unverified')}; exit 4 ;;
   *) [ "$_OUTSIDE_EXIT" -ne 0 ] && exit "$_OUTSIDE_EXIT"; exit 1 ;;
 esac
-echo 'OUTSIDE_STATUS: completed provider=${v.id} host=${ctx.host}'`;
+echo ${status('completed')}`;
 }
 
 /** The reviewer's required last line: lib/outside-review-result.ts reads a review clean only from it. */
@@ -177,8 +181,9 @@ export function outsideVoiceInvocation(ctx: TemplateContext, requested: OutsideC
         : planRecommendation
           ? "Request severity (Critical, High, Medium or Low) per finding and the prompt's Recommendation and VERDICT lines."
           : `Request severity (Critical, High, Medium or Low) per finding, a Recommendation: <action> because <reason> line, and ${VERDICT_LAST_LINE}.`;
-  const preparation = `${['plan-ceo-review', 'plan-eng-review'].includes(ctx.skillName)
-      ? 'Create a private prompt file: run `umask 077; mktemp "${TMPDIR:-/tmp}/gstack-plan-prompt.XXXXXXXX"` in Bash and keep the returned path. Use Write to put the **complete prompt and context**, including actual plan/spec/source, in that file'
+  const planPrompt = ['plan-ceo-review', 'plan-eng-review'].includes(ctx.skillName);
+  const preparation = `${planPrompt
+      ? 'Create a private prompt file: run `[ ! -L .gstack -a ! -L .gstack/tmp ] && mkdir -p -m700 .gstack/tmp && mktemp "$PWD/.gstack/tmp/gstack-plan-prompt.XXXXXX"` and keep the returned path. Use Write to put the **complete prompt and context**, including actual plan/spec/source, in it'
       : 'Write the **complete prompt and context**, including actual plan/spec/source, to a private file'}${outsideVoiceFor(ctx).id === 'claude-code' ? ' (Claude Code has no tools, git or path access)' : ''}. Substitute its shell-quoted path for \`<prepared-prompt-file>\`; never interpolate user text into shell source. ${completion}`;
   return `${preparation}
 
@@ -186,7 +191,29 @@ export function outsideVoiceInvocation(ctx: TemplateContext, requested: OutsideC
 ${outsideVoiceCommand(ctx, opts)}
 \`\`\`
 
-Use Bash \`timeout: ${gateMs}\`; show the full response in a \`tool-output\` fence. Require successful execution and valid markers. Refusal, empty/malformed output, missing ${planRecommendation ? 'Recommendation: <action> because <reason>' : opts.purpose === 'design-direction' ? 'Recommendation' : 'score/severity/completion'} markers, timeout or CLI failure means \`outside_status: unavailable\`. P0/P1 findings block like native ones; \`OUTSIDE_STATUS: unverified\` is missing coverage. ${opts.purpose === 'design-direction' ? 'Continue completed proposals; native completion does not count as outside coverage.' : opts.nativeAlreadyRequired === 'dispatched' ? 'A dispatched native pass runs once either way; outside output cannot complete it.' : opts.nativeAlreadyRequired ? 'Retain the required native pass without duplicating it; it cannot complete outside coverage.' : "Use the caller's fallback; missing coverage is never clean/PASS."} After either outcome, delete only your private prompt; scratch cleanup is automatic.`;
+Use Bash \`timeout: ${gateMs}\`; show the full response in a \`tool-output\` fence. Require successful execution and valid markers. Refusal, empty/malformed output, missing ${planRecommendation ? 'Recommendation: <action> because <reason>' : opts.purpose === 'design-direction' ? 'Recommendation' : 'score/severity/completion'} markers, timeout or CLI failure means \`outside_status: unavailable\`. P0/P1 findings block like native ones; \`OUTSIDE_STATUS: unverified\` is missing coverage. ${opts.purpose === 'design-direction' ? 'Continue completed proposals; native completion does not count as outside coverage.' : opts.nativeAlreadyRequired === 'dispatched' ? 'A dispatched native pass runs once either way; outside output cannot complete it.' : opts.nativeAlreadyRequired ? 'Retain the required native pass without duplicating it; it cannot complete outside coverage.' : "Use the caller's fallback; missing coverage is never clean/PASS."} After either outcome, ${planPrompt ? "run `rm -- '<prepared-prompt-file>'`" : 'delete only your private prompt'}; scratch cleanup is automatic.`;
+}
+
+/**
+ * The Codex passes of standalone /review run through bin/gstack-outside-voice (GEVA-590): one command whose tool prints
+ * `OUTSIDE_STATUS: <status> ... pass=<pass>` on every outcome, so a model that rewrites the shell cannot drop the line
+ * /review's Stop-hook contract (item outside-voice) reads from the Bash result.
+ */
+export function outsideVoiceHelperInvocation(ctx: TemplateContext, opts: { pass: 'adversarial' | 'edge-case' | 'structured'; gate: 'review' | 'structured'; appendDiffBase?: string }): string {
+  const bin = toShellPath(ctx.paths.binDir);
+  const completion = opts.gate === 'structured'
+    ? `Put the filesystem boundary first. Request [P0]-[P3] severity tags and ${VERDICT_LAST_LINE}.`
+    : `Request severity (Critical, High, Medium or Low) per finding, a Recommendation: <action> because <reason> line, and ${VERDICT_LAST_LINE}.`;
+  const run = `"${bin}/gstack-outside-voice" run --runner codex-cli --pass ${opts.pass} --gate ${opts.gate} --effort high --timeout-ms ${OUTSIDE_GATE_MAX_MS - OUTSIDE_CLEANUP_MS} --show${opts.appendDiffBase ? ` --append-diff ${opts.appendDiffBase}` : ''} --prompt '<prepared-prompt-file>' --out "$_OUTSIDE_TMP/review.md"`;
+  return `Write the **complete prompt and context**, including actual plan/spec/source, to a private file. Substitute its shell-quoted path for \`<prepared-prompt-file>\`; never interpolate user text into shell source. ${completion}
+
+Run this block unchanged and never call \`codex\` yourself: \`gstack-outside-voice\` runs Codex, prints the review, \`VERDICT:\` and \`FINDINGS:\`, and on every outcome ends with its own \`OUTSIDE_STATUS: <status> ... pass=${opts.pass}\` line, the record the Stop check reads.
+
+\`\`\`bash
+${[runtimeRootPrelude(ctx), outsideVoiceGuard(ctx), '_OUTSIDE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/gstack-outside.XXXXXXXX") || exit 1', 'trap \'rm -r "$_OUTSIDE_TMP"\' EXIT', run].filter(Boolean).join('\n')}
+\`\`\`
+
+Use Bash \`timeout: ${OUTSIDE_GATE_MAX_MS}\` in the foreground, never \`run_in_background\`; show the full response in a \`tool-output\` fence. Only \`OUTSIDE_STATUS: completed\` is outside coverage; \`unverified\` is missing coverage, and any other status (refusal, empty or malformed output, timeout, CLI failure) means \`outside_status: unavailable\` for the reason it names. P0/P1 findings block like native ones. Retain the required native pass without duplicating it; it cannot complete outside coverage. After either outcome, delete only your private prompt; scratch cleanup is automatic.`;
 }
 
 /**
@@ -227,12 +254,21 @@ export function outsideVoiceFailurePolicy(ctx: TemplateContext, opts: OutsideVoi
   ].join('\n');
 }
 
-export function outsideVoiceProvenance(ctx: TemplateContext, phase: string): string {
+export function outsideVoiceProvenance(ctx: TemplateContext, phase: string, opts: { skillIdNote?: string } = {}): string {
   const v = outsideVoiceFor(ctx);
-  return `Retain the historical review-log skill ID; add \`"host":"${ctx.host}","outside_provider":"${v.id}","outside_status":"completed|unavailable|disabled|skipped","phase":"${phase}"\`. Record differing attempt outcomes separately. \`source:"${v.id}"\` requires completed CLI output; native uses \`source:"in-host"\` (historical \`source:"claude"\`: native Claude). Availability/native fallback is not outside completion. Preserve all reported modelUsage; unknown model identity stays unknown.${v.id === 'codex' ? ' Under `GSTACK_CODEX_NO_SANDBOX=1` add `"codex_sandbox":"danger-full-access"`.' : ''}`;
+  const lead = opts.skillIdNote ?? 'Retain the historical review-log skill ID';
+  return `${lead}; add \`"host":"${ctx.host}","outside_provider":"${v.id}","outside_status":"completed|unavailable|disabled|skipped","phase":"${phase}"\`. Record differing attempt outcomes separately. \`source:"${v.id}"\` requires completed CLI output; native uses \`source:"in-host"\` (historical \`source:"claude"\`: native Claude). Availability/native fallback is not outside completion. Preserve all reported modelUsage; unknown model identity stays unknown.${v.id === 'codex' ? ' Under `GSTACK_CODEX_NO_SANDBOX=1` add `"codex_sandbox":"danger-full-access"`.' : ''}`;
 }
 
 export function generateOutsideVoiceRouting(ctx: TemplateContext): string {
   const v = outsideVoiceFor(ctx);
   return `Generic “second opinion”, “outside review”, or “cross-model review” requests use \`/${v.skillName}\` (namespaced: \`/gstack-${v.skillName}\`). This selection follows the **${ctx.host} harness**, independently of model configuration. Explicit provider requests take precedence: Codex means \`/codex\`; Claude Code means \`/claude-code\`. Never silently substitute another provider. If that provider is the current harness, report that no outside invocation ran and suggest the other wrapper only as a separate user choice. Wrapper availability: Claude Code installs only /codex; Codex installs only /claude-code; other harnesses install both. Repair stale installations with \`setup --host ${ctx.host}\`. There is no /claude compatibility alias.`;
+}
+
+export function generateReviewInlineOutsidePreflight(ctx: TemplateContext): string {
+  const v = outsideVoiceFor(ctx);
+  if (v.id === 'claude-code') {
+    return `run \`gstack-review-precision preflight --host codex\` (Claude Code outside voice; read \`sections/edge-case-audit.md\` if \`ready\`/\`unverified\`/fail)`;
+  }
+  return `run \`gstack-codex-probe preflight --native-review 2>/dev/null || gstack-review-precision preflight --host claude\` (\`edge-case-audit.md\` if \`ready\`/\`unverified\`/fail)`;
 }

@@ -319,7 +319,7 @@ evidence that it helps on frontier models, or with a stated reason, an owner
 and a date by which a fair test will measure it.
 
 A fair test runs Claude Code's own system prompt (the `claude_code` preset,
-not the Agent SDK's stub), on frontier models (today Opus 5.5 and GPT-6.1 Sol,
+not the Agent SDK's stub), on frontier models (today Opus 5.5 and Gemini 4 Neon,
 plus at most one named low-cost model), against a no-gstack arm that is masked
 so it cannot read gstack. A result from the stub, from Haiku or Sonnet alone,
 or from an unmasked arm is a lead, not a verdict.
@@ -331,7 +331,7 @@ keep it, fix the method, or cut it, and say which plainly. A cut, like any
 attempt that fails or is shelved, gets a short write-up before it closes
 (docs/shelved-attempt.md).
 
-Safety and security guards (careful, freeze, guard, unfreeze, cso) stay on
+Safety and security guards (careful, freeze, guard, unfreeze) stay on
 their stated reason: they stop the rare bad run that an average score can't see.
 
 Measure the biggest parts first, the ones that load the most on the most runs.
