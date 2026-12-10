@@ -42,7 +42,7 @@ pip-tools==7.7.0
     # via sf-skills (pyproject.toml)
 platformdirs==4.12.4
     # via black
-pluggy==1.6.0
+pluggy==1.7.0
     # via
     #   pytest
     #   pytest-cov
@@ -71,13 +71,13 @@ wheel==0.48.0
 # --- Additional dependencies from v2 framework ---
 # AI
 anthropic>=0.122.0
-pydantic>=2.14.3
+pydantic>=2.14.4
 
 # Salesforce
 simple-salesforce>=1.12.11
 
 # AWS
-boto3>=1.44.10
+boto3>=1.44.16
 
 # Documents
 python-docx>=1.2.0
@@ -85,12 +85,12 @@ markdown>=3.10.3
 
 # Content Watcher
 feedparser>=6.0.14
-google-api-python-client>=2.201.0
+google-api-python-client>=2.202.0
 beautifulsoup4>=4.15.0
 requests>=2.34.2
 
 # Utilities
-httpx>=0.28.1
+httpx>=0.29.0
 pyyaml>=6.0.4
 python-dotenv>=1.2.4
 tenacity>=9.2.1
