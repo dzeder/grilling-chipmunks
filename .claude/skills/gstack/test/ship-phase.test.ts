@@ -12,8 +12,9 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { extractReceipt, orderReceipt, placeReceipt, receiptSummaryLine, validateReceipt } from '../lib/ship-receipt';
-import { resultLines } from '../lib/ship-phase';
+import { replayLines, resultLines, runPhase } from '../lib/ship-phase';
 import { cleanup, makeFixtureRepo, runBin, type FixtureRepo } from './helpers/restamp-fixture';
+import { shipFixture } from './helpers/ship-bin-fixture';
 
 const ROOT = path.resolve(import.meta.dir, '..');
 const BIN_DIR = path.join(ROOT, 'bin');
@@ -47,10 +48,19 @@ const bin = (b: Box, name: string, args: string[], extra: NodeJS.ProcessEnv = {}
 const phase = (b: Box, args: string[], cmds: string[], extra: NodeJS.ProcessEnv = {}) =>
   bin(b, 'gstack-ship-phase', ['run', '--dir', path.join(b.root, 'run'), ...args, '--', ...cmds], extra);
 const ledgerOf = (b: Box) => /ledger=(\S+)/.exec(fs.readFileSync(b.record, 'utf8'))![1]!;
-const backdate = (b: Box, minutes: number) => {
+/** Appends a gstack call every 2 minutes from `fromMin` to `toMin` minutes ago to the box's call log, as a run that keeps working writes. */
+const calls = (b: Box, fromMin: number, toMin: number, cwd?: string) => {
+  const rows: string[] = [];
+  for (let m = fromMin; m >= toMin; m -= 2) rows.push(JSON.stringify({ v: 1, bin: 'gstack-ship-phase', sub: 'run', start: new Date(Date.now() - m * 60_000).toISOString(), ms: 1000, exit: 0, ...(cwd ? { cwd } : {}) }));
+  fs.mkdirSync(b.state, { recursive: true });
+  fs.appendFileSync(path.join(b.state, 'ship-calls.jsonl'), rows.join('\n') + '\n');
+};
+/** Moves the run's start back `minutes`; an active run (the default) made a gstack call every 2 minutes since. */
+const backdate = (b: Box, minutes: number, active = true) => {
   const l = JSON.parse(fs.readFileSync(ledgerOf(b), 'utf8'));
   l.created_at = new Date(Date.now() - minutes * 60_000).toISOString();
   fs.writeFileSync(ledgerOf(b), JSON.stringify(l, null, 2));
+  if (active) calls(b, minutes, 0);
 };
 const start = (b: Box, mode: 'observe' | 'admit' = 'observe') => {
   const r = bin(b, 'gstack-ship-budget', ['start', '--record', b.record, ...(mode === 'observe' ? ['--mode', 'observe'] : []), '--reading', '1000', '--credits', '1']);
@@ -58,6 +68,119 @@ const start = (b: Box, mode: 'observe' | 'admit' = 'observe') => {
 };
 
 describe('gstack-ship-phase run', () => {
+  test('Phase 2 reconciles a pending failure before a changed list and retains the failed attempt across repair', async () => {
+    const b = box();
+    const phaseDir = path.join(b.root, 'run/phases/2');
+    const journal = () => JSON.parse(fs.readFileSync(path.join(phaseDir, 'journal.json'), 'utf8'));
+    const startCmd = `${BIN_DIR}/gstack-ship-budget start --record ${b.record} --mode observe --reading 1000 --credits 1`;
+    const args = ['--phase', '2', '--record', b.record];
+    const failed = [startCmd, `for i in {1..200}; do test -f ${b.root}/release && break; sleep .05; done; echo 'FAIL: old suite'; exit 3`];
+    const repaired = [startCmd, `echo repaired >> ${b.root}/count`];
+    expect(phase(b, args, [startCmd]).status).toBe(0);
+    const waiting = phase(b, [...args, '--wait-s', '0'], failed);
+    fs.writeFileSync(`${b.root}/release`, '');
+    expect(waiting.stdout).toContain('WAITING: 2/2');
+    for (let k = 0; k < 200 && !fs.existsSync(`${phaseDir}/2.log.exit`); k++) await Bun.sleep(25);
+    const original = journal().entries;
+    expect(original[1].state).toBe('running');
+    expect(fs.readFileSync(`${original[1].log}.exit`, 'utf8')).toBe('3\n');
+    backdate(b, 105);
+    expect(phase(b, args, repaired).stdout).toContain('STOP: past 100 minutes');
+    expect(journal().entries).toEqual(original);
+    const ledger = ledgerOf(b);
+    const stop = path.join(path.dirname(ledger), 'stop.json');
+    const history = fs.readFileSync(stop, 'utf8');
+    expect(bin(b, 'gstack-ship-budget', ['resume', '--record', b.record, '--reading', '2000']).status).toBe(0);
+    const resumed = JSON.parse(fs.readFileSync(ledger, 'utf8'));
+    const reconcile = phase(b, args, repaired);
+    expect(reconcile.status, reconcile.stdout).toBe(3);
+    expect(reconcile.stdout).toContain('exit=3');
+    expect(reconcile.stdout).not.toContain('REPLACED:');
+    expect(fs.existsSync(`${b.root}/count`)).toBe(false);
+    const prior = journal().entries[1];
+    expect(prior).toMatchObject({ state: 'failed', exit: 3, log: original[1].log, cmd: failed[1] });
+    expect(phase(b, args, repaired).status).toBe(0);
+    expect(journal().entries[0]).toEqual(original[0]);
+    expect(journal().failures).toEqual([prior]);
+    expect(fs.readFileSync(prior.log, 'utf8')).toContain('FAIL: old suite');
+    expect(fs.readFileSync(`${prior.log}.exit`, 'utf8')).toBe('3\n');
+    expect(fs.readFileSync(`${b.root}/count`, 'utf8')).toBe('repaired\n');
+    expect(fs.readFileSync(stop, 'utf8')).toBe(history);
+    expect(JSON.parse(fs.readFileSync(ledgerOf(b), 'utf8'))).toEqual(resumed);
+  }, 60_000);
+
+  test('Phase 2 never replaces a pending suite without an exit or starts a second writer', () => {
+    const b = box();
+    const cmd = `for i in {1..200}; do test -f ${b.root}/release && break; sleep .05; done; echo 'TEST: original'`;
+    const args = ['--phase', '2'];
+    const first = phase(b, [...args, '--wait-s', '0'], [cmd]);
+    expect(first.stdout).toContain('WAITING:');
+    const replaced = phase(b, args, [`touch ${b.root}/overlap`]);
+    fs.writeFileSync(`${b.root}/release`, '');
+    expect(replaced.status, replaced.stdout).toBe(3);
+    expect(replaced.stdout).not.toContain('REPLACED:');
+    expect(fs.existsSync(`${b.root}/overlap`)).toBe(false);
+    expect(phase(b, args, [cmd]).stdout).toContain('TEST: original');
+  }, 60_000);
+
+  test('a late Phase 2 waiter cannot overwrite a reconciliation and retry', async () => {
+    const b = box();
+    const dir = path.join(b.root, 'run');
+    const cmd = 'sleep .1; exit 3';
+    const late = runPhase({ dir, phase: '2', cwd: b.repo, env: b.env, commands: [cmd], pollMs: 2000 });
+    const result = late.catch(e => String(e.message));
+    const args = ['--phase', '2'];
+    expect(phase(b, args, [cmd]).status).toBe(3);
+    expect(phase(b, args, ['true']).status).toBe(0);
+    expect(await result).toContain('journal changed in another call');
+    const final = JSON.parse(fs.readFileSync(path.join(dir, 'phases/2/journal.json'), 'utf8'));
+    expect(final.entries[0]).toMatchObject({ cmd: 'true', state: 'done', exit: 0 });
+    expect(final.failures[0]).toMatchObject({ cmd, state: 'failed', exit: 3 });
+  }, 30_000);
+
+  test('Phase 2 replays Step 5 only at its actual head, working tree and fetched base', () => {
+    const f = shipFixture({ '.gitignore': '.gstack/tmp/\n', 'test/app.test.ts': `import {test} from 'bun:test'; test('app', () => {});\n`,
+      '.gstack/pregate.json': '{"runner":"bun test {files}","dependencies":{"src/b.ts":["test/app.test.ts"]}}\n' });
+    try {
+      expect(f.run(path.join(BIN_DIR, 'gstack-ship-preflight'), ['--base', 'main', '--run', 'original']).status).toBe(0);
+      const original = fs.readFileSync(path.join(f.work, '.git/gstack-ship-run'), 'utf8');
+      const run = (pin = '') => f.run(path.join(BIN_DIR, 'gstack-ship-phase'), ['run', '--dir', f.root, '--phase', '2', '--',
+        `${pin}${BIN_DIR}/gstack-ship-preflight --tests-only --base main --lane 'app=bun test test/app.test.ts'`]);
+      const first = run();
+      expect(first.status, first.stdout + first.stderr).toBe(0);
+      expect(first.stdout).toContain('LANE: app pass exit=0 tests_ran=1');
+      expect(run().stdout).toContain('done earlier');
+      f.write({ 'new.ts': 'export const extra = true;\n' });
+      const dirty = run();
+      fs.unlinkSync(path.join(f.work, 'new.ts'));
+      expect(f.git('commit', '--allow-empty', '-qm', 'same tree').status).toBe(0);
+      const newHead = run();
+      const repair = f.git('rev-parse', 'HEAD').stdout.trim();
+      const checkHead = `test "$(git rev-parse HEAD)" = ${repair} && `;
+      expect(run(checkHead).status).toBe(0);
+      f.advanceBase({ 'runner': 'new\n', '.gstack/ship-policy.json': '{"history":"merge-only"}\n' });
+      expect(f.git('fetch', 'origin', 'main').status).toBe(0);
+      const moved = run(checkHead);
+      expect([dirty.status, moved.status, newHead.status]).toEqual([3, 3, 3]);
+      for (const r of [dirty, moved, newHead]) {
+        expect(r.stdout).not.toContain('PREGATE: pass');
+        expect(r.stdout).not.toContain('PHASE: 2 done');
+      }
+      const base = f.git('rev-parse', 'origin/main').stdout.trim();
+      expect(f.git('merge', '--no-ff', '--no-edit', base).status).toBe(0);
+      expect(f.git('show', '-s', '--format=%P').stdout.trim()).toBe(`${repair} ${base}`);
+      const head = f.git('rev-parse', 'HEAD').stdout.trim();
+      const fresh = run(`test "$(git rev-parse HEAD)" = ${head} && test "$(git rev-parse origin/main)" = ${base} && `);
+      expect(fresh.status, fresh.stdout + fresh.stderr).toBe(0);
+      expect(fresh.stdout).toContain('LANE: app pass exit=0 tests_ran=1');
+      const pg = JSON.parse(fs.readFileSync(path.join(f.work, '.gstack/tmp/pregate.json'), 'utf8'));
+      expect(pg.checks).toHaveLength(9);
+      expect(pg).toMatchObject({ head, tree: f.git('rev-parse', 'HEAD^{tree}').stdout.trim(), base: `origin/main@${base.slice(0, 12)}` });
+      expect(f.run(path.join(BIN_DIR, 'gstack-pregate'), ['verify', '--base', 'main']).status).toBe(0);
+      expect(fs.readFileSync(path.join(f.work, '.git/gstack-ship-run'), 'utf8')).toBe(original);
+    } finally { f.cleanup(); }
+  }, 90_000);
+
   // Value: protects=a phase is one command that prints only result lines and resumes from its journal: a rerun after a failure starts at the failed command, finished ones stay done, and a changed list reruns from the first change; fails_when=the runner reruns finished commands (a second budget start, a second preflight), prints whole logs into the parent, or keeps a stale result after the command text changed;
   //   why_new=G2: the one-call-per-phase rule was prose and conductors made 121-308 calls; seam=none; no_claim=how many calls a model makes
   test('result lines only, a failed command stops the phase, and the same command resumes at it', () => {
@@ -118,6 +241,44 @@ describe('gstack-ship-phase run', () => {
     expect(resultLines('noise\nBUDGET: used=1\n  INDENTED: no\ngstack-ship-receipt write: refused (X)\nGSTACK_RESULT: skill=ship\nlower: no\n'))
       .toEqual(['BUDGET: used=1', 'gstack-ship-receipt write: refused (X)', 'GSTACK_RESULT: skill=ship']);
   });
+
+  test('replayLines suppresses stale BUDGET: lines (and trailing tree-meter label) while keeping non-budget lines', () => {
+    expect(replayLines([
+      'BUDGET_RUN: id=r1 ledger=/x/budget.json',
+      'BUDGET_DEFAULT_CAP: 50M (default)',
+      'BUDGET: used=0 credits=0 reserved=0 verdict=continue',
+      'METER: tree (root counter, upper bound)',
+      'FIRST: ran',
+    ])).toEqual([
+      'BUDGET_RUN: id=r1 ledger=/x/budget.json',
+      'BUDGET_DEFAULT_CAP: 50M (default)',
+      'FIRST: ran',
+    ]);
+  });
+
+  test('done-earlier retry suppresses stale BUDGET: replay from start while preserving fresh BUDGET: emission', () => {
+    const b = box();
+    const flag = path.join(b.root, 'ready');
+    const cmdStart = `${BIN_DIR}/gstack-ship-budget start --record ${b.record} --mode observe --reading 1000 --credits 10`;
+    const cmdWork = `test -f ${flag} || { echo 'FAIL: needs fix'; exit 1; }; echo 'BUDGET: used=9000 verdict=continue'; echo 'WORK: ok'`;
+
+    // Attempt 1: command 1 executes fresh -> fresh BUDGET: line is emitted
+    const first = phase(b, ['--phase', '2'], [cmdStart, cmdWork]);
+    expect(first.status).toBe(3);
+    expect(first.stdout).toContain('RAN: 1/2 exit=0');
+    expect(first.stdout).toContain('BUDGET_RUN:');
+    expect(first.stdout).toMatch(/^BUDGET: used=0 /m);
+
+    // Attempt 2: command 1 is done earlier -> stale BUDGET: used=0 is suppressed, while fresh BUDGET: from command 2 is preserved
+    fs.writeFileSync(flag, 'ok');
+    const retry = phase(b, ['--phase', '2'], [cmdStart, cmdWork]);
+    expect(retry.status, retry.stdout + retry.stderr).toBe(0);
+    expect(retry.stdout).toContain('RAN: 1/2 exit=0 (done earlier)');
+    expect(retry.stdout).toContain('BUDGET_RUN:');
+    expect(retry.stdout).not.toMatch(/^BUDGET: used=0 /m);
+    expect(retry.stdout).toContain('BUDGET: used=9000 verdict=continue');
+    expect(retry.stdout).toContain('WORK: ok');
+  }, 60_000);
 
   test('usage errors exit 2 and run nothing', () => {
     const b = box();
@@ -187,6 +348,55 @@ describe('the Capy phase program', () => {
     expect(out.split('\n').find(l => l.startsWith('NOTE: 6 '))).toMatch(/^NOTE: 6 used=1000 credits=1000 calls=\d+$/);
   });
 
+  test('absent or unparseable cost.dollars omits --credits instead of fabricating 0, while explicit $0.00 keeps credits=0', async () => {
+    // Failing input 1: start has dollars="$10.00", later note has absent or unparseable dollars (must not crash with BUDGET_READING_REJECTED)
+    const b1 = box();
+    const h1 = host(b1);
+    const readings1: Array<{ tokens: number; dollars?: unknown }> = [
+      { tokens: 2000, dollars: '$10.00' },
+      { tokens: 3000 },
+      { tokens: 4000, dollars: 'N/A' },
+      { tokens: 5000, dollars: '' },
+      { tokens: 6000, dollars: '-$5.00' },
+    ];
+    let idx1 = 0;
+    h1.tools.thread.get = async () => ({ cost: readings1[Math.min(idx1++, readings1.length - 1)] }) as never;
+    const run1 = path.join(b1.root, 'run');
+    const out1 = await h1.run({ dir: run1, phase: 2, record: b1.record, jam: 'jam_syn', step: '6', cwd: b1.repo, commands: [
+      `gstack-ship-budget start --record ${b1.record} --mode observe --reading "$GSTACK_SHIP_READING" --credits "$GSTACK_SHIP_CREDITS"`] });
+    expect(out1).not.toContain('STOP:');
+    expect(out1).not.toContain('BUDGET_READING_REJECTED');
+    expect(out1).toMatch(/^NOTE: 6 used=1000 credits=0 /m);
+    for (const [phaseNum, step] of [[3, '7'], [4, '8'], [5, '9']] as const) {
+      const nextOut = await h1.run({ dir: run1, phase: phaseNum, record: b1.record, jam: 'jam_syn', step, cwd: b1.repo, commands: [] });
+      expect(nextOut).not.toContain('STOP:');
+      expect(nextOut).not.toContain('BUDGET_READING_REJECTED');
+    }
+    expect(JSON.parse(fs.readFileSync(ledgerOf(b1), 'utf8')).credits).toEqual({ baseline: 10000, last: 10000 });
+
+    // Failing input 2: absent dollars on start leaves credits unknown (undefined), not 0
+    const b2 = box();
+    const h2 = host(b2);
+    let tok2 = 1000;
+    h2.tools.thread.get = async () => { tok2 += 1000; return { cost: { tokens: tok2 } } as never; };
+    const out2 = await h2.run({ dir: path.join(b2.root, 'run'), phase: 2, record: b2.record, jam: 'jam_syn', step: '6', cwd: b2.repo, commands: [
+      `gstack-ship-budget start --record ${b2.record} --mode observe --reading "$GSTACK_SHIP_READING" --credits "$GSTACK_SHIP_CREDITS"`] });
+    expect(out2).not.toContain('STOP:');
+    expect(out2).not.toContain('credits=');
+    expect(JSON.parse(fs.readFileSync(ledgerOf(b2), 'utf8')).credits).toBeUndefined();
+
+    // Valid control: explicit "$0.00" is preserved as genuine numeric 0
+    const b3 = box();
+    const h3 = host(b3);
+    let tok3 = 1000;
+    h3.tools.thread.get = async () => { tok3 += 1000; return { cost: { tokens: tok3, dollars: '$0.00' } } as never; };
+    const out3 = await h3.run({ dir: path.join(b3.root, 'run'), phase: 2, record: b3.record, jam: 'jam_syn', step: '6', cwd: b3.repo, commands: [
+      `gstack-ship-budget start --record ${b3.record} --mode observe --reading "$GSTACK_SHIP_READING" --credits "$GSTACK_SHIP_CREDITS"`] });
+    expect(out3).not.toContain('STOP:');
+    expect(out3.split('\n').find(l => l.startsWith('NOTE: 6 '))).toMatch(/^NOTE: 6 used=1000 credits=0 calls=\d+$/);
+    expect(JSON.parse(fs.readFileSync(ledgerOf(b3), 'utf8')).credits).toEqual({ baseline: 0, last: 0 });
+  });
+
   // Value: protects=a review phase is the same one call: after its commands, the program hands the review pass program its pass input with the launch, checkout, record and jam, and returns that program's lines; a phase whose commands stop never dispatches; fails_when=the phase program dispatches after a failed command, or drops the record or jam the pass notes with;
   //   why_new=G2 (dispatches inside the phase call); seam=gstack-review-dispatch program, replaced by a stub that echoes its input; no_claim=the pass program's own behavior (test/review-pass.test.ts)
   test('with input.pass it runs the review pass program on that input, and never after a failed command', async () => {
@@ -218,7 +428,7 @@ describe('the 100-minute stop', () => {
     expect(lines[0]).toMatch(/^NOTE: 6 used=2000 credits=2/);
     const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: b.repo, encoding: 'utf8', timeout: 30_000 }).stdout.trim();
     const dir = path.dirname(ledgerOf(b));
-    expect(lines[1]).toMatch(new RegExp(`^STOP: past 100 minutes \\(10[01] min since \\S+\\) head=${head.slice(0, 12)} rounds=0 calls=\\d+ next=Phase 3: audits and review state=${dir}/stop\\.json$`));
+    expect(lines[1]).toMatch(new RegExp(`^STOP: past 100 minutes \\(10[01] active min since \\S+, 0 min parked\\) head=${head.slice(0, 12)} rounds=0 calls=\\d+ next=Phase 3: audits and review state=${dir}/stop\\.json$`));
     expect(lines.at(-1)).toBe(`GSTACK_RESULT: skill=ship status=incomplete run=${dir}`);
     const state = JSON.parse(fs.readFileSync(path.join(dir, 'stop.json'), 'utf8'));
     expect(state).toMatchObject({ kind: 'gstack-ship-stop', reason: 'past_100_minutes', head, rounds: 0, next: 'Phase 3: audits and review', step: '6', record: b.record });
@@ -244,7 +454,7 @@ describe('the 100-minute stop', () => {
     const marker = path.join(b.root, 'phase-ran');
     const late = phase(b, ['--phase', '5', '--record', b.record], [`touch ${marker}`]);
     expect(late.status).toBe(3);
-    expect(late.stdout).toMatch(/^STOP: past 100 minutes \(1[12]\d min since /);
+    expect(late.stdout).toMatch(/^STOP: past 100 minutes \(1[12]\d active min since /);
     expect(late.stdout).toContain('next=Phase 3: audits and review');
     expect(fs.existsSync(marker)).toBe(false);
     const admit = box();
@@ -252,6 +462,90 @@ describe('the 100-minute stop', () => {
     backdate(admit, 300);
     const note = bin(admit, 'gstack-ship-budget', ['note', '--record', admit.record, '--step', '6', '--reading', '2000', '--credits', '2']);
     expect(note.stdout).not.toContain('past 100 minutes');
+  });
+
+  // Value: protects=the 100-minute clock counts active time: a lane parked on CI or a Captain ruling (no gstack call for over 5 minutes)
+  //   does not trip it, while a run that keeps calling gstack past 100 minutes still stops, and with no call log the clock is wall time;
+  //   fails_when=a run 3 hours old with 50 active minutes stops mid-run (GSKI-1 #12, HARN-1 #7), a runaway pass loop with no idle gap runs
+  //   on, or a host with no call log never stops; why_new=the stop was only driven with created_at backdated; seam=the call log;
+  //   no_claim=work that runs no gstack command, which the call log cannot see
+  test('parked stretches do not count toward 100 minutes; a busy run and a run with no call log still stop', () => {
+    const parked = box();
+    start(parked);
+    backdate(parked, 180, false);
+    calls(parked, 180, 150);
+    calls(parked, 20, 0);
+    const ok = bin(parked, 'gstack-ship-budget', ['note', '--record', parked.record, '--step', '16', '--reading', '2000', '--credits', '2']);
+    expect(ok.status, ok.stdout + ok.stderr).toBe(0);
+    expect(ok.stdout).not.toContain('past 100 minutes');
+    const busy = box();
+    start(busy);
+    backdate(busy, 180, false);
+    calls(busy, 180, 150);
+    calls(busy, 110, 0);
+    const late = bin(busy, 'gstack-ship-budget', ['note', '--record', busy.record, '--step', '16', '--reading', '2000', '--credits', '2']);
+    expect(late.status).toBe(3);
+    expect(late.stdout).toMatch(/^STOP: past 100 minutes \(1[34]\d active min since \S+, 3\d min parked\) /m);
+    const state = JSON.parse(fs.readFileSync(path.join(path.dirname(ledgerOf(busy)), 'stop.json'), 'utf8'));
+    expect(state).toMatchObject({ clock_source: 'log', elapsed_min: 180 });
+    const wall = box();
+    start(wall);
+    backdate(wall, 101, false);
+    fs.rmSync(path.join(wall.state, 'ship-calls.jsonl'), { force: true });
+    const plain = bin(wall, 'gstack-ship-budget', ['note', '--record', wall.record, '--step', '6', '--reading', '2000', '--credits', '2'], { GSTACK_CAPY: '' });
+    expect(plain.status).toBe(3);
+    expect(plain.stdout).toMatch(/^STOP: past 100 minutes \(10[01] active min since \S+, 0 min parked\) /m);
+  });
+
+  // Value: protects=a start on a run past 100 active minutes that no note stopped yet records the stop and re-attaches instead of
+  //   handing out a fresh clock; fails_when=a rerun of start supersedes a run past its time limit (targeted money reader, ship-1-p4);
+  //   why_new=the stop was only driven through note; seam=the ledger's created_at and the call log; no_claim=admit mode
+  test('a start on a run past 100 active minutes records the time stop instead of opening a new run', async () => {
+    const { changeRunRecord } = await import('../lib/ship-run-record');
+    const b = box();
+    start(b);
+    expect(changeRunRecord(b.repo, 'preflight', 'r1').ok).toBe(true);
+    backdate(b, 110);
+    const again = bin(b, 'gstack-ship-budget', ['start', '--record', b.record, '--mode', 'observe', '--reading', '2000', '--credits', '2']);
+    expect(again.status, again.stdout + again.stderr).toBe(3);
+    expect(again.stdout).not.toContain('SUPERSEDED:');
+    expect(again.stdout).toMatch(/^STOP: past 100 minutes /m);
+    expect(JSON.parse(fs.readFileSync(ledgerOf(b), 'utf8')).stopped?.reason).toBe('past_100_minutes');
+  });
+
+  // Value: protects=gstack calls another checkout makes on the same state root never count as this run's active time; fails_when=a
+  //   parked lane stops at 100 minutes because a sibling lane on the same machine kept calling gstack (outside-voice, ship-1-p2);
+  //   why_new=the case above wrote rows with no cwd; seam=the call log's cwd field; no_claim=two runs in one checkout
+  test("another checkout's gstack calls do not keep a parked run's clock running", () => {
+    const b = box();
+    start(b);
+    backdate(b, 180, false);
+    calls(b, 180, 150, b.repo);
+    calls(b, 148, 22, path.join(b.root, 'elsewhere'));
+    calls(b, 20, 0, b.repo);
+    const ok = bin(b, 'gstack-ship-budget', ['note', '--record', b.record, '--step', '16', '--reading', '2000', '--credits', '2']);
+    expect(ok.status, ok.stdout + ok.stderr).toBe(0);
+    expect(ok.stdout).not.toContain('past 100 minutes');
+  });
+
+  // Value: protects=gstack calls in a nested checkout or submodule under the run's checkout never count as the parent run's active time, while a
+  //   plain subdirectory of the checkout still does; fails_when=a lane working in a nested checkout keeps the parent checkout's parked run ticking
+  //   until it stops at 100 minutes, because the clock compared path prefixes (GSTA-892 ruled note at lib/ship-clock.ts:39);
+  //   why_new=the case above used a sibling directory; seam=the call log's cwd field; no_claim=a cwd deleted since its row, which falls back to the prefix
+  test("a nested checkout's gstack calls do not keep the parent checkout's clock running; a subdirectory's do", () => {
+    for (const [where, stops] of [['nested', false], ['src', true]] as const) {
+      const b = box();
+      start(b);
+      backdate(b, 180, false);
+      const dir = path.join(b.repo, where === 'nested' ? 'vendor/nested' : 'src');
+      fs.mkdirSync(dir, { recursive: true });
+      if (where === 'nested') expect(spawnSync('git', ['init', '-q'], { cwd: dir, timeout: 30_000 }).status).toBe(0);
+      calls(b, 180, 150, b.repo);
+      calls(b, 148, 22, dir);
+      calls(b, 20, 0, b.repo);
+      const r = bin(b, 'gstack-ship-budget', ['note', '--record', b.record, '--step', '16', '--reading', '2000', '--credits', '2']);
+      expect([where, r.status, r.stdout.includes('past 100 minutes')]).toEqual([where, stops ? 3 : 0, stops]);
+    }
   });
 });
 

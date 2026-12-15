@@ -8,6 +8,9 @@ import { summarizeReviewLoop } from '../lib/review-scope';
 import { sectionTexts } from '../lib/review-brief';
 import { createHash } from 'node:crypto';
 import { asMainBeforeGst3562 } from './helpers/gst3562-replay';
+import { asMainBeforeGst4140 } from './helpers/gst4140-replay';
+import { asMainBeforeHarn92 } from './helpers/harn92-replay';
+import { asMainBeforeLightSplit } from './helpers/light-reliability-replay';
 
 const ROOT = path.join(import.meta.dir, '..');
 const none = scanNumbers({});
@@ -56,12 +59,10 @@ describe('nextStep: the transition table', () => {
     expect(nextStep({ fullPasses: FULL_PASS_CAP, last: 'full', fixedBlocking: true, touchedGate: true })).toMatchObject(readOnly);
     expect(nextStep({ fullPasses: FULL_PASS_CAP + 1, last: 'full', fixedBlocking: true })).toMatchObject({ step: 'stop', reason: expect.stringContaining("a fix followed the read-only final review: the lane's Captain decides") });
   });
-  test('below-floor fixes in round 2 get the read-only full review unless a light diff\'s fixes change no runtime lines; after a fix-check they finish with notes', () => {
+  test('below-floor fixes in round 2 get the read-only full review unless a light diff\'s fixes change no runtime lines', () => {
     expect(nextStep({ fullPasses: FULL_PASS_CAP, last: 'full', fixedBelow: true })).toMatchObject(readOnly);
     expect(nextStep({ fullPasses: FULL_PASS_CAP, last: 'full', fixedBelow: true, rangeRuntimeLines: 0 }, 'light')).toMatchObject({ step: 'done', reason: expect.stringContaining('notes') });
     expect(nextStep({ fullPasses: FULL_PASS_CAP, last: 'full', fixedBelow: true, rangeRuntimeLines: 0 }, 'standard')).toMatchObject(readOnly);
-    expect(nextStep({ fullPasses: 1, last: 'fix-check', fixedBelow: true })).toMatchObject({ step: 'done', reason: expect.stringContaining('notes') });
-    expect(nextStep({ fullPasses: 1, last: 'fix-check', fixedBelow: true, fixedBlocking: true }).step).toBe('stop');
   });
   test('a light pass 1 whose below-floor fixes change no runtime lines is done; a runtime fix or a deeper diff gets the full pass on the range (GST-3562 A)', () => {
     expect(nextStep({ fullPasses: 1, last: 'full', fixedBelow: true, rangeRuntimeLines: 0 }, 'light').step).toBe('done');
@@ -71,23 +72,18 @@ describe('nextStep: the transition table', () => {
   });
   test('a blocker open at the cap stops', () => expect(nextStep({ fullPasses: FULL_PASS_CAP, last: 'full', blockingOpen: true }).step).toBe('stop'));
   test('a blocker open with no fix stops', () => expect(nextStep({ fullPasses: 1, last: 'full', blockingOpen: true }).step).toBe('stop'));
-  test('a fix-check that finds a blocker stops, never a third full pass', () => {
-    expect(nextStep({ fullPasses: 1, last: 'fix-check', blockingOpen: true }).step).toBe('stop');
-    expect(nextStep({ fullPasses: 2, last: 'fix-check', fixedBlocking: true }).step).toBe('stop');
-  });
-  test('a clean fix-check is done', () => expect(nextStep({ fullPasses: 1, last: 'fix-check' }).step).toBe('done'));
 });
 
-// Value: protects=on gate class Step 11's adversarial, outside and targeted voices run before any Captain or owner exit the round cap reaches (since GST-3562 A a round-2 fix first gets the read-only full review, which dispatches them), and a recorded owner grant dispatches its one scoped fix-check after round 2, once; fails_when=a gate-class stop at the cap comes before Step 11 (C6-36 after-opus: next=stop, no voice ran), or a recorded grant still stops (C6-36 after-opus-grant: the lane hand-dispatched the fix-check);
-//   why_new=GST-967; seam=nextStep, planReview; no_claim=the voices' or the fix-check's verdicts
-describe('GST-967: the round cap limits fix rounds, not the gate-class voices; a recorded grant runs its fix-check', () => {
+// Value: protects=on gate class Step 11's adversarial, outside and targeted voices run before any Captain or owner exit the round cap reaches (since GST-3562 A a round-2 fix first gets the read-only full review, which dispatches them); fails_when=a gate-class stop at the cap comes before Step 11 (C6-36 after-opus: next=stop, no voice ran);
+//   why_new=GST-967; seam=nextStep, planReview; no_claim=the voices' verdicts
+describe('GST-967: the round cap limits fix rounds, not the gate-class voices', () => {
   const capStop = { fullPasses: FULL_PASS_CAP, last: 'full', fixedBlocking: true } as const;
   // GST-3562 A: a blocker fixed in round 2 now gets one read-only full review of the final head, so the Captain stop moves to a fix
   //   after that review (readOnlyStop); a blocker left open and a fix-check's blocker still stop at round 2.
   const readOnlyStop = { ...capStop, fullPasses: FULL_PASS_CAP + 1 };
   test('a gate-class blocker stop at the cap runs Step 11\'s voices before the Captain or owner stop, then stops', () => {
     expect(nextStep({ ...readOnlyStop, gate: true })).toMatchObject({ step: 'voices', reason: expect.stringContaining("Step 11's voices") });
-    for (const o of [{ fullPasses: FULL_PASS_CAP, blockingOpen: true }, { fixedBlocking: false, fixedBelow: true, touchedGate: true }, { fullPasses: 1, last: 'fix-check' as const }, { fullPasses: 1, blockingOpen: true }]) expect(nextStep({ ...readOnlyStop, gate: true, ...o }).step).toBe('voices');
+    for (const o of [{ fullPasses: FULL_PASS_CAP, blockingOpen: true }, { fixedBlocking: false, fixedBelow: true, touchedGate: true }, { fullPasses: 1, blockingOpen: true }]) expect(nextStep({ ...readOnlyStop, gate: true, ...o }).step).toBe('voices');
     expect(nextStep({ ...readOnlyStop, gate: true, adversarialRan: true }).step).toBe('stop');
     expect(nextStep(readOnlyStop).step).toBe('stop');
     expect(nextStep({ ...capStop, gate: true })).toMatchObject({ step: 'full', reason: expect.stringContaining('read-only final review (R51)') });
@@ -101,103 +97,42 @@ describe('GST-967: the round cap limits fix rounds, not the gate-class voices; a
     expect([v.class, v.next.step, roles(v)]).toEqual(['gate', 'voices', ['adversarial-native:adversarial:full', 'outside-voice:outside-voice:host', 'targeted:targeted:full']]);
     expect(planReview(base({ gateTagged: 1, adversarialRan: true, targeted: { classes: ['gate'] }, history: after })).next.step).toBe('stop');
   });
-  // GST-3562 A: a grant no longer replaces the read-only full review a round-2 fix gets (R51), so it changes nothing there or
-  //   after that review; only the one fix-check after a round-2 fix-check (GEVA-223, below) still answers a grant.
-  test('a recorded grant after a round-2 full pass changes nothing: the fix gets the read-only full review, and a fix after it stops', () => {
-    const g = { ...capStop, granted: 'a-feb4aba31633' };
-    expect(nextStep(g)).toEqual(nextStep(capStop));
-    expect(nextStep(g)).toMatchObject({ step: 'full', reason: expect.stringContaining('read-only final review (R51)') });
-    expect(roles(planReview(base({ history: g })))).not.toContain('fix-check:fix-check:full');
-    for (const o of [{ gate: true }, { gate: true, adversarialRan: true }, { fixedBlocking: false, fixedBelow: true, touchedGate: true }, { fullPasses: FULL_PASS_CAP + 1 }, { fullPasses: FULL_PASS_CAP + 1, gate: true, adversarialRan: true }, { priorFull: 1 }])
-      expect([o, nextStep({ ...g, ...o })]).toEqual([o, nextStep({ ...capStop, ...o })]);
-    expect(nextStep({ fullPasses: 1, last: 'fix-check', fixedBlocking: true, granted: 'a-1' }).step).toBe('stop');
-    expect(nextStep({ ...g, blockingOpen: true }).step).toBe('stop');
-    expect(nextStep({ fullPasses: FULL_PASS_CAP, last: 'fix-check', granted: 'a-1' }).step).toBe('done');
-    expect(nextStep({ fullPasses: FULL_PASS_CAP, last: 'fix-check', fixedBlocking: true, granted: 'a-1' }).step).toBe('stop');
-  });
-  // Value: protects=a recorded grant gets its one fix-check when round 2 was itself a fix-check (GEVA-223), without restating
-  //   history as a full pass; fails_when=the planner prints stop despite the grant, runs a second granted fix-check, or grants
-  //   one with a blocker open; seam=nextStep; no_claim=the CLI's grant binding to the stop head
-  test('a recorded grant after a round-2 fix-check runs its one fix-check, and never a second (GEVA-223)', () => {
-    const h = { fullPasses: 1, last: 'fix-check', fixedBlocking: true, granted: 'a-a17f3fd0a47a', fixChecks: 1 } as const;
-    expect(nextStep(h)).toMatchObject({ step: 'fix-check', reason: expect.stringContaining('a-a17f3fd0a47a') });
-    expect(nextStep({ ...h, fixedBlocking: false, touchedGate: true }).step).toBe('fix-check');
-    expect(nextStep({ ...h, gate: true }).step).toBe('voices');
-    expect(nextStep({ ...h, gate: true, adversarialRan: true }).step).toBe('fix-check');
-    for (const o of [{ fixChecks: 2 }, { fixChecks: undefined }, { blockingOpen: true }, { granted: undefined }, { fullPasses: FULL_PASS_CAP }]) expect([o, nextStep({ ...h, ...o }).step]).toEqual([o, 'stop']);
-  });
-  // Value: protects=after a fix-check, edits after the review bound (--post-review) with a new recorded grant plan one more fix-check,
-  //   the next link of finish's chain, in either panel and after Step 11 on gate class; without a grant, with a blocker open, or
-  //   outside --post-review it stays a stop; fails_when=the planner tells the lane to get a grant and then ignores it (GST-1676);
-  //   seam=nextStep; no_claim=the CLI's binding of the grant to a stop head after the last fix-check's commit
-  test('a new grant after a fix-check plans the next chained fix-check for edits after the review bound (GST-1676)', () => {
-    const h = { fullPasses: FULL_PASS_CAP, last: 'fix-check', touchedGate: true, fixedBelow: false, granted: 'a-060fed2b73ee', fixChecks: 2, postReview: true } as const;
-    expect(nextStep(h)).toMatchObject({ step: 'fix-check', reason: expect.stringContaining('a-060fed2b73ee') });
-    expect(nextStep({ ...h, lean: true }).step).toBe('fix-check');
-    expect(nextStep({ ...h, fullPasses: 1, fixChecks: 1 }).step).toBe('fix-check');
-    expect(nextStep({ ...h, gate: true }).step).toBe('voices');
-    expect(nextStep({ ...h, gate: true, adversarialRan: true }).step).toBe('fix-check');
-    for (const o of [{ granted: undefined }, { blockingOpen: true }, { postReview: false }, { postReview: undefined }]) expect([o, nextStep({ ...h, ...o }).step]).toEqual([o, 'stop']);
-    expect(nextStep({ ...h, last: 'full', fullPasses: 1, fixedBelow: true }).step).toBe('full');
-  });
-  // Value: protects=in the loop, a grant the CLI bound to the last fix-check's own stop head (`chained`) plans one more fix-check
-  //   after any number of fix-checks (GEVA-363's third round), after Step 11 on gate class; without that binding a fix-check still
-  //   never earns another; fails_when=the planner prints stop for a new grant (GST-1681) or plans one for an unbound grant;
-  //   seam=nextStep; no_claim=the CLI's binding (test/review-plan-cli.test.ts)
-  test('a new grant bound to the last fix-check\'s stop plans the next chained fix-check in the loop (GST-1681)', () => {
-    const h = { fullPasses: 1, last: 'fix-check', fixedBlocking: true, granted: 'a-5214be46db1e', fixChecks: 2, chained: true } as const;
-    expect(nextStep(h)).toMatchObject({ step: 'fix-check', reason: expect.stringContaining('a-5214be46db1e') });
-    expect(nextStep({ ...h, lean: true }).step).toBe('fix-check');
-    expect(nextStep({ ...h, fullPasses: FULL_PASS_CAP }).step).toBe('fix-check');
-    expect(nextStep({ ...h, gate: true }).step).toBe('voices');
-    expect(nextStep({ ...h, gate: true, adversarialRan: true }).step).toBe('fix-check');
-    for (const o of [{ chained: false }, { chained: undefined }, { granted: undefined }, { blockingOpen: true }]) expect([o, nextStep({ ...h, ...o }).step]).toEqual([o, 'stop']);
-    expect(nextStep({ ...h, fixedBlocking: false }).step).toBe('done');
-  });
   test('docs/review-policy.md\'s transitions table and rule 3 say both', () => {
     const doc = fs.readFileSync(path.join(ROOT, 'docs', 'review-policy.md'), 'utf8');
-    const table = doc.slice(doc.indexOf('<a id="transitions"></a>'), doc.indexOf('A **fix-check** is one reviewer'));
+    const table = doc.slice(doc.indexOf('<a id="transitions"></a>'), doc.indexOf('<a id="scoped-pass"></a>'));
     expect(table).toContain("| a stop (any row above) on gate class before Step 11's voices ran | Step 11's voices (adversarial, outside, targeted), then ask again with `--adversarial-ran` |");
-    expect(table).toContain('| the stop after a fix-check (granted before GST-3562) that was the run\'s only one, with the owner\'s recorded grant (`--grant <approval id>`) | one more scoped fix-check, after Step 11 on gate class, until a later release removes it; a grant after a round-2 full pass buys nothing, because the read-only full review replaces it |');
+    expect(table).not.toContain('granted before GST-3562');
     const rule3 = doc.slice(doc.indexOf('3. **Two rounds is the cap**'), doc.indexOf('<a id="transitions"></a>')).replace(/\s+/g, ' ');
     expect(rule3).toContain("The cap limits fix rounds, not Step 11's voices");
-    expect(rule3).toContain('`gstack-review-plan --grant <approval id> --range-base <round 2\'s PASS_HEAD>`');
+    expect(rule3).toContain('/gstack-ship plans no fix-check (GST-3562 A)');
+    expect(rule3).toContain('Owner grants of a fix-check and round grants are gone (GST-3562 part 4)');
   });
 });
 
 /**
  * GST-967's safety property, as a permanent invariant over the transitions table (Captain, 2026-11-02: the invariant is the
  * gate, a reader the second check). Every state: passes 0-3, each last step, every mix of the four fix flags, gate class or
- * not, Step 11 run or not, grant recorded or not.
+ * not, Step 11 run or not. Grants left the table in GST-3562 part 4.
  */
-describe('GST-967 invariant: no gate-class owner exit before Step 11\'s voices; a recorded grant always gets its fix-check', () => {
-  // Value: protects=a gate-class plan never stops (the exit where the owner may ship with open notes) before Step 11's adversarial, outside and targeted voices ran, voices is planned only then and dispatches all three, and a recorded grant turns only the stop after the one round-2 fix-check (GEVA-223) into exactly one fix-check, after Step 11 on gate class, while changing nothing else, so it never repeats and never replaces GST-3562 A's read-only full review; fails_when=any state breaks one of those, so a later edit to nextStep cannot fail open;
+describe('GST-967 invariant: no gate-class owner exit before Step 11\'s voices', () => {
+  // Value: protects=a gate-class plan never stops (the exit where the owner may ship with open notes) before Step 11's adversarial, outside and targeted voices ran, and voices is planned only then and dispatches all three
   //   why_new=GST-967 (three earlier fixes failed open and a reviewer caught each after the fact); seam=nextStep, planReview; no_claim=the parent following NEXT
   test('every state of the table holds the property', () => {
-    let states = 0, voices = 0, grants = 0;
-    for (const fullPasses of [0, 1, 2, 3]) for (const last of ['none', 'full', 'fix-check'] as const) for (let bits = 0; bits < 16; bits++)
+    let states = 0, voices = 0;
+    for (const fullPasses of [0, 1, 2, 3]) for (const last of ['none', 'full'] as const) for (let bits = 0; bits < 16; bits++)
       for (const gate of [false, true]) for (const adversarialRan of [false, true]) {
         const h = { fullPasses, last, fixedBlocking: !!(bits & 1), fixedBelow: !!(bits & 2), blockingOpen: !!(bits & 4), touchedGate: !!(bits & 8), gate, adversarialRan };
-        for (const fixChecks of [0, 1]) {
-          const plain = nextStep({ ...h, fixChecks }), granted = nextStep({ ...h, fixChecks, granted: 'a-1' });
-          const ungatedStop = nextStep({ ...h, fixChecks, gate: false }).step === 'stop';
-          states++;
-          for (const n of [plain, granted]) {
-            if (gate && !adversarialRan) expect(n.step).not.toBe('stop');
-            if (n.step === 'voices') expect([gate, adversarialRan, ungatedStop]).toEqual([true, false, true]);
-          }
-          if (plain.step === 'voices') voices++;
-          const owed = ungatedStop && !h.blockingOpen && last === 'fix-check' && fullPasses === FULL_PASS_CAP - 1 && fixChecks === 1 && (!gate || adversarialRan);
-          if (owed) grants++;
-          expect([granted.step === 'fix-check' && plain.step !== 'fix-check', granted.step === plain.step]).toEqual([owed, !owed]);
-          if (owed) expect(granted.reason).toContain('a-1');
-        }
+        const n = nextStep(h);
+        const ungated = nextStep({ ...h, gate: false }).step;
+        states++;
+        if (gate && !adversarialRan) expect([n.step === 'stop', n.step === 'done']).toEqual([false, false]);
+        if (n.step === 'voices') { voices++; expect([gate, adversarialRan, ungated === 'stop' || ungated === 'done', n.thenDone === (ungated === 'done' || undefined)]).toEqual([true, false, true, true]); }
       }
-    expect(states).toBe(4 * 3 * 16 * 2 * 2 * 2);
-    expect([voices > 0, grants > 0]).toEqual([true, true]);
+    expect(states).toBe(4 * 2 * 16 * 2 * 2);
+    expect(voices > 0).toBe(true);
     const gatePlan = (o: Partial<PlanInput>) => planReview(base({ gateTagged: 1, targeted: { classes: ['gate'] }, ...o }));
-    for (const fullPasses of [1, 2]) for (const last of ['full', 'fix-check'] as const) for (let bits = 0; bits < 16; bits++) {
-      const p = gatePlan({ history: { fullPasses, last, fixedBlocking: !!(bits & 1), fixedBelow: !!(bits & 2), blockingOpen: !!(bits & 4), touchedGate: !!(bits & 8), granted: bits & 1 ? 'a-1' : undefined } });
+    for (const fullPasses of [1, 2]) for (let bits = 0; bits < 16; bits++) {
+      const p = gatePlan({ history: { fullPasses, last: 'full', fixedBlocking: !!(bits & 1), fixedBelow: !!(bits & 2), blockingOpen: !!(bits & 4), touchedGate: !!(bits & 8) } });
       expect(p.next.step).not.toBe('stop');
       if (p.next.step === 'voices') expect(p.dispatches.map(d => d.role)).toEqual(['adversarial-native', 'outside-voice', 'targeted']);
     }
@@ -235,7 +170,8 @@ function asMainBeforeGst3187(input: PlanInput, p: ReturnType<typeof planReview>)
   const h = input.history;
   if (!(h.last === 'full' && h.touchedGate && !h.fixedBlocking && !h.fixedBelow && !h.blockingOpen)) return { plan: p };
   expect(['full', 'stop', 'voices']).toContain(p.next.step);
-  const main = planReview({ ...input, history: { ...h, touchedGate: false } });
+  const mainInput = { ...input, history: { ...h, touchedGate: false } };
+  const main = asMainBeforeHarn92(mainInput, planReview(mainInput)).plan;
   expect(main.next).toEqual({ step: 'done', reason: 'the step applied no edits' });
   return { plan: main, changed: p.next.step };
 }
@@ -247,10 +183,17 @@ const R51_CASES = 28;
  * grid case with main's transition table at 0408128, checks that every case the branch changes is an allowed kind, and reads it
  * back as main's plan before the GST-3187 and R51 adapters run. On this grid: (a) 20 fix-checks become a full pass on the
  * range, (d) 10 cases main left done with an unread below-floor fix get their review, and (e) 60 stops (or voices before a stop)
- * on a blocker fixed or a gate edit at the cap become one read-only full review of the final head.
+ * on a blocker fixed or a gate edit at the cap become one read-only full review of the final head; (h) the 480 cases whose last
+ * step was a fix-check are histories gstack-review-plan no longer accepts (GST-3562 part 4) and read back as main's plan.
  */
-const GST3562_967_CASES = { a: 20, d: 10, e: 60 };
-const MAIN_SECTIONS = '0608589f33d7cc47f27ccf98538d1c76edc1a475075b419de12c76ba9c433518';
+const GST3562_967_CASES = { a: 20, d: 10, e: 60, h: 480 };
+/**
+ * GST-4140 adds readers and drops none (test/helpers/gst4140-replay.ts): after Step 11 ran, a full pass at standard or full depth
+ * on code or gate class lists the outside voice again, and the read-only final review lists the native adversarial again too.
+ */
+const GST4140_967_CASES = { 'gate:outside': 38, 'light:outside': 28, 'standard:outside': 38 };
+/* HARN-92 adds readers and drops none (test/helpers/harn92-replay.ts): on gate class before Step 11 ran, a loop main left done plans Step 11's voices first; each such case reads back as main's done. */
+const MAIN_SECTIONS = '2b62d8f664b1c9538963edc5d796abb2308293486644a74c634b8e37bf9aff57';
 describe('GST-967 dispatch-superset no-loss check', () => {
   // Value: protects=the no-loss rule for review-depth changes: GST-967 drops, renames and re-efforts no reviewer main dispatches on any grid case, changes no brief body, and GST-3562 A changes only the kinds its replay allows; fails_when=a non-stop plan changes outside those kinds, a voices step appears off gate class or after Step 11, it dispatches anything but the three voices, or a brief body moves;
   //   why_new=GST-967; seam=planReview, sectionTexts; no_claim=what the added voices find (they only add coverage)
@@ -268,13 +211,22 @@ describe('GST-967 dispatch-superset no-loss check', () => {
     let r51 = 0;
     const gst3187: Record<string, number> = {};
     const gst3562: Record<string, number> = {};
+    const gst4140: Record<string, number> = {};
+    const harn92: Record<string, number> = {};
+    const lightSplit: Record<string, number> = {};
     for (const [name, f] of Object.entries(fixtures)) for (const fullPasses of [0, 1, 2]) for (const last of ['none', 'full', 'fix-check'] as const) for (let bits = 0; bits < 16; bits++) for (const adversarialRan of [false, true]) {
       const history = { fullPasses, last, fixedBlocking: !!(bits & 1), fixedBelow: !!(bits & 2), blockingOpen: !!(bits & 4), touchedGate: !!(bits & 8) };
       const input = { ...f, numbers: none, history, adversarialRan } as PlanInput;
-      const { plan: main0408128, kind } = asMainBeforeGst3562(input, planReview(input));
+      const { plan: harn, added: h92 } = asMainBeforeHarn92(input, planReview(input));
+      if (h92) harn92[name] = (harn92[name] ?? 0) + 1;
+      const { plan: branch, kind } = asMainBeforeGst3562(input, harn);
       if (kind) gst3562[kind] = (gst3562[kind] ?? 0) + 1;
-      const { plan: p, changed } = asMainBeforeGst3187(input, main0408128);
+      const { plan: main0408128, kind: added } = asMainBeforeGst4140(input, branch);
+      if (added) gst4140[`${name}:${added}`] = (gst4140[`${name}:${added}`] ?? 0) + 1;
+      const { plan: preLight, changed } = asMainBeforeGst3187(input, main0408128);
       if (changed) gst3187[`${name}:${changed}`] = (gst3187[`${name}:${changed}`] ?? 0) + 1;
+      const { plan: p, split } = asMainBeforeLightSplit(input, preLight);
+      if (split) lightSplit[name] = (lightSplit[name] ?? 0) + 1;
       let { step, reason } = p.next;
       const back = asMainBeforeR51(p);
       if (back.added) r51++;
@@ -291,6 +243,10 @@ describe('GST-967 dispatch-superset no-loss check', () => {
       'docs:full': 4, 'docs:stop': 2, 'gate:full': 4, 'gate:stop': 1, 'gate:voices': 1, 'light:full': 4, 'light:stop': 2, 'standard:full': 4, 'standard:stop': 2, 'tests:full': 4, 'tests:stop': 2,
     });
     expect(gst3562).toEqual(GST3562_967_CASES);
+    expect(gst4140).toEqual(GST4140_967_CASES);
+    expect(harn92).toEqual({ gate: 6 });
+    expect(Object.keys(lightSplit)).toEqual(['light']);
+    expect(lightSplit.light).toBeGreaterThan(0);
     expect(sha(sectionTexts(ROOT))).toBe(MAIN_SECTIONS);
   });
 });
@@ -311,7 +267,7 @@ describe('GST-972 follow-up: review-exclude and default-base are gate paths; har
     const paths = ['test/helpers/e2e-gate.ts', 'scripts/harness-pins/test/helpers/e2e-gate.ts.json'];
     const p = planReview(base({ paths, scope: { SCOPE_TESTS: 'true' }, diffLines: 20, consumed: [] }));
     expect([p.class, roles(p)]).toEqual(['code', ['specialist:batched:full', 'adversarial-native:adversarial:full']]);
-    expect(batch(p)).toEqual(expect.arrayContaining(['testing', 'security']));
+    expect(batch(p)).toEqual(expect.arrayContaining(['testing', 'reliability']));
   });
 });
 
@@ -330,9 +286,10 @@ const MAIN_972_PLANS = '798e56faf8a44c182b77e1638b9a80c554a5d727bb56a84786b1c115
  * merge. A replaces narrow re-checks with full rounds…"): both grids, the real paths (0) and the stand-ins (1), go through
  * asMainBeforeGst3562 first, which checks each changed step is an allowed kind and plans it with main's table at 0408128, so this
  * check still compares only the GST-972 class and depth moves. Per grid: (a) 16 fix-checks become a full pass on the range,
- * (d) 8 unread below-floor fixes get their review, (e) 48 cap stops become one read-only full review.
+ * (d) 8 unread below-floor fixes get their review, (e) 48 cap stops become one read-only full review, (h) 384 fix-check histories
+ * are retired inputs (GST-3562 part 4).
  */
-const GST3562_972_CASES = { '0:a': 16, '0:d': 8, '0:e': 48, '1:a': 16, '1:d': 8, '1:e': 48 };
+const GST3562_972_CASES = { '0:a': 16, '0:d': 8, '0:e': 48, '0:h': 384, '1:a': 16, '1:d': 8, '1:e': 48, '1:h': 384 };
 describe('GST-972 follow-up no-loss check', () => {
   // Value: protects=the no-loss rule for review-depth changes: the GST-972 follow-up drops no reviewer main dispatched and lowers no class, depth or effort beyond the named Red Team split; fails_when=a stand-in stops matching main's plans, a reader disappears, a class or depth falls, or an effort falls anywhere else;
   //   why_new=GST-972 follow-up; seam=planReview; no_claim=what the added readers find (they only add coverage)
@@ -345,14 +302,21 @@ describe('GST-972 follow-up no-loss check', () => {
       pin: [['scripts/harness-pins/scripts/lib/paid-plan.ts.json'], ['scripts/lib/paid-plan.ts.json'], {}],
     };
     const gst3562: Record<string, number> = {};
+    const gst4140: Record<string, number> = {};
+    const harn92: Record<string, number> = {};
     const grid = (pick: 0 | 1) => {
       const rows: { name: string; fullPasses: number; last: string; bits: number; adversarialRan: boolean; class: string; depth: string; step: string; dispatches: { role: string; name: string; effort: string; checklists: string[] }[] }[] = [];
       for (const [name, c] of Object.entries(cases)) for (const fullPasses of [0, 1, 2]) for (const last of ['none', 'full', 'fix-check'] as const) for (let bits = 0; bits < 16; bits++) for (const adversarialRan of [false, true]) {
         const history = { fullPasses, last, fixedBlocking: !!(bits & 1), fixedBelow: !!(bits & 2), blockingOpen: !!(bits & 4), touchedGate: !!(bits & 8) };
         const input = { paths: c[pick], scope: c[2], gateTagged: 0, diffLines: 40, consumed: [], numbers: none, history, adversarialRan } as PlanInput;
-        const { plan: main0408128, kind } = asMainBeforeGst3562(input, planReview(input));
+        const { plan: harn, added: h92 } = asMainBeforeHarn92(input, planReview(input));
+        if (h92) harn92[`${pick}:${name}`] = (harn92[`${pick}:${name}`] ?? 0) + 1;
+        const { plan: branch, kind } = asMainBeforeGst3562(input, harn);
         if (kind) gst3562[`${pick}:${kind}`] = (gst3562[`${pick}:${kind}`] ?? 0) + 1;
-        const p = pick ? asMainBeforeGst3187(input, main0408128).plan : main0408128;
+        const { plan: main0408128, kind: added } = asMainBeforeGst4140(input, branch);
+        if (added) gst4140[`${pick}:${added}`] = (gst4140[`${pick}:${added}`] ?? 0) + 1;
+        const preLight = pick ? asMainBeforeGst3187(input, main0408128).plan : main0408128;
+        const p = asMainBeforeLightSplit(input, preLight).plan;
         rows.push({ name, fullPasses, last, bits, adversarialRan, class: p.class, depth: p.depth, step: p.next.step, dispatches: (pick ? asMainBeforeR51(p).dispatches : p.dispatches).map(d => ({ role: d.role, name: d.name, effort: d.effort, checklists: d.checklists ?? [] })) });
       }
       return rows;
@@ -380,6 +344,8 @@ describe('GST-972 follow-up no-loss check', () => {
       'review-exclude: code/light -> gate/full': 288, 'default-base: code/light -> gate/full': 288, 'helper+pin: tests/light -> code/light': 288, 'pin: docs/light -> code/light': 288,
     }]);
     expect(gst3562).toEqual(GST3562_972_CASES);
+    expect(gst4140).toEqual({ '0:outside': 132, '1:outside': 56 });
+    expect(harn92).toEqual({ '0:default-base': 6, '0:review-exclude': 6 });
   });
 });
 
@@ -411,14 +377,14 @@ describe('GST-2547: a tests-only diff gets one reader (R51)', () => {
   });
   test('code with no runtime lines (registered outputs only) gets one batched reader on the code checklists over the whole diff', () => {
     const p = planReview(base({ paths: ['src/gen.ts'], perPath: [{ path: 'src/gen.ts', lines: 30, binary: false }], registry: { sha: 'a', outputs: ['src/gen.ts'] } }));
-    expect([p.class, p.runtimeLines, p.dispatches]).toEqual(['code', 0, [{ role: 'specialist', name: 'batched', effort: 'medium', exclude: [], checklists: ['testing', 'security'] }]]);
+    expect([p.class, p.runtimeLines, p.dispatches]).toEqual(['code', 0, [{ role: 'specialist', name: 'batched', effort: 'medium', exclude: [], checklists: ['testing'], brief_profile: 'light-reliability' }]]);
   });
-  test('controls: the docs, code, gate and security plans are main\'s', () => {
+  test('controls: the docs, code, gate and security plans are main\'s (with zero-risk light code on reliability)', () => {
     const plan = (o: Partial<PlanInput>) => { const p = planReview(base(o)); return [p.class, p.depth, p.dispatches.map(d => `${d.role}:${d.name}:${d.effort}${d.checklists ? `[${d.checklists.join(',')}]` : ''}`)]; };
     expect(plan({ paths: ['docs/howto.md'], scope: {}, gateTagged: null })).toEqual(['docs', 'light', []]);
     expect(plan({ paths: ['docs/howto.md'], scope: {}, gateTagged: null, shape: off })).toEqual(['docs', 'light', []]);
-    expect(plan({})).toEqual(['code', 'light', ['specialist:batched:full[testing,security,red-team]', 'adversarial-native:adversarial:full']]);
-    expect(plan({ shape: off })).toEqual(['code', 'light', ['adversarial-native:single:full[testing,security,red-team]']]);
+    expect(plan({})).toEqual(['code', 'light', ['specialist:batched:full[testing,reliability]', 'adversarial-native:adversarial:full']]);
+    expect(plan({ shape: off })).toEqual(['code', 'light', ['adversarial-native:single:full[testing,reliability]']]);
     const panel = ['specialist:batched:medium[testing,security]', 'red-team:red-team:full', 'adversarial-native:adversarial:full', 'outside-voice:outside-voice:host'];
     expect(plan({ gateTagged: 1, targeted: { classes: ['gate'] } })).toEqual(['gate', 'full', [...panel, 'targeted:targeted:full']]);
     expect(plan({ gateTagged: 1, shape: off })).toEqual(['gate', 'full', ['adversarial-native:merged:full[testing,security,red-team]']]);
@@ -438,6 +404,314 @@ describe('scanNumbers', () => {
     ['the smallest two-sided p with 16 clusters is 2 x 0.5^6 = 0.031'],
     ['the miss split is 10/52'], ['p falls to 3.05e-5'], ['median 1.4 passes per PR'], ['Hot-memory hits: 10 of 62'],
   ])('a bare numeric claim counts: %s', line => expect(scanNumbers({ 'docs/comparing-runs.md': [line] }).publishes).toBe(true));
+
+  // Value: protects=plain prose edits around unchanged numbers within a diff change block do not fire false numeric claims,
+  //   while modified, duplicated, added, swapped, reattributed, currency/unit/operator/sign/keyword-changed, cross-hunk-moved,
+  //   or ++-prefixed claims still fail closed;
+  //   fails_when=unchanged numbers cancel across hunks or rows, partial matches hide trailing digits ($1_000->$1_000_000,
+  //   p < .05 -> p > .05, 1.4GB2 -> 1.4GB9), adjacent measurements swap cleanly, or mismatched blocks drop raw added claims;
+  //   seam=scanNumbers(added, blocks)
+  test('per-block ordered claim-signature check keeps unchanged prose plain while failing closed on any claim change or swap', () => {
+    const file = 'STYLE.md';
+    // Exact plain-prose bullet edits leaving 8/12 and (1.4 s) byte-for-byte unchanged stay plain.
+    const unchangedBlocks = [
+      {
+        removed: ['- Status pill shows `8/12 EARS ON` while waiting for setup.'],
+        added: ['- Status badge displays `8/12 EARS ON` during idle monitoring.'],
+      },
+      {
+        removed: ['- Transition eases out gently (1.4 s) before settling.'],
+        added: ['- Transition eases out smoothly (1.4 s) once settled.'],
+      },
+    ];
+    const unchangedAdded = unchangedBlocks.flatMap(b => b.added);
+    expect(scanNumbers({ [file]: unchangedAdded }, { [file]: unchangedBlocks })).toEqual({ publishes: false, claims: 0, fingerprint: 'none' });
+    // Single-argument scanNumbers keeps exact backward-compatible raw added-line behavior.
+    expect(scanNumbers({ [file]: unchangedAdded })).toMatchObject({ publishes: true, claims: 2 });
+
+    // Reflowing one bullet into two lines or appending a plain non-claim note line keeps unchanged numbers plain.
+    const wrapped = [{
+      removed: ['- Transition eases out gently (1.4 s) and shows `8/12 EARS ON`.'],
+      added: ['- Transition eases out smoothly (1.4 s)', '  and displays `8/12 EARS ON` when idle.'],
+    }];
+    expect(scanNumbers({ [file]: wrapped[0]!.added }, { [file]: wrapped }).publishes).toBe(false);
+    const withPlainNote = [{
+      removed: ['- Accuracy is 95% on the test suite.'],
+      added: ['- Accuracy is 95% across the entire test suite.', 'See palette tokens below.'],
+    }];
+    expect(scanNumbers({ [file]: withPlainNote[0]!.added }, { [file]: withPlainNote }).publishes).toBe(false);
+
+    // Every single-line numeric, operator, sign, currency, scale, unit, underscore, exponent, identifier, or keyword mutation MUST count.
+    const mutatedCases: Array<[string, string, string]> = [
+      ['modified duration', '- Transition eases (1.4 s).', '- Transition eases (2.4 s).'],
+      ['modified ratio', '- Pill shows `8/12 EARS ON`.', '- Pill shows `9/12 EARS ON`.'],
+      ['added second number', '- Transition eases (1.4 s).', '- Transition eases (1.4 s) after (3.0 s).'],
+      ['duplicated same number', '- Transition eases (1.4 s).', '- Transition eases (1.4 s) then settles in (1.4 s).'],
+      ['changed unit s->ms', '- Transition eases (1.4 s).', '- Transition eases (1.4 ms).'],
+      ['changed unit GB->TB', '- Buffer cap is 1.4 GB.', '- Buffer cap is 1.4 TB.'],
+      ['changed unit case MB->Mb', '- Buffer cap is 1.4 MB.', '- Buffer cap is 1.4 Mb.'],
+      ['changed unenumerated unit h->years', '- Latency p50 is 4.7 h.', '- Latency p50 is 4.7 years.'],
+      ['changed comma-grouped unit ms->hours', '- Timeout: 1,200 ms.', '- Timeout: 1,200 hours.'],
+      ['changed comma-grouped unit ms->%', '- Metric: 1,200 ms.', '- Metric: 1,200%.'],
+      ['changed scientific unit ms->s', '- Timeout: 1.4e5 ms.', '- Timeout: 1.4e5 s.'],
+      ['changed ratio unit %->ms', '- Ratio 10/52%.', '- Ratio 10/52 ms.'],
+      ['changed currency second digit', '- Costs $42 per run.', '- Costs $49 per run.'],
+      ['changed currency cents', '- Costs $4.20 per run.', '- Costs $4.50 per run.'],
+      ['changed currency comparator', '- Monthly limit <= $500.', '- Monthly limit >= $500.'],
+      ['changed currency equality', '- Rebate = $100.', '- Rebate != $100.'],
+      ['changed currency scale word', '- Annual revenue: $5 million.', '- Annual revenue: $5 billion.'],
+      ['changed currency scale suffix', '- Total volume: $5.', '- Total volume: $5T.'],
+      ['changed currency billing period', '- Pro plan: $10/month.', '- Pro plan: $10/day.'],
+      ['changed currency spaced period', '- Pro plan: $10 / month.', '- Pro plan: $10 / day.'],
+      ['changed currency prefix code', '- Bounty: US$50.', '- Bounty: CA$50.'],
+      ['changed leading-dot currency symbol', '- Discount rate: $.50.', '- Discount rate: €.50.'],
+      ['changed trailing currency symbol', '- Rebate: 10.50 €.', '- Rebate: 10.50 £.'],
+      ['changed underscore currency digits', '- Annual threshold: $1_000.', '- Annual threshold: $1_000_000.'],
+      ['changed underscore eq digits', '- Default LIMIT = 1_000.', '- Default LIMIT = 1_000_000.'],
+      ['changed scientific currency', '- Grant: $10.50e2.', '- Grant: $10.50e9.'],
+      ['changed alnum unit suffix', '- Size 1.4GB2.', '- Size 1.4GB9.'],
+      ['changed alnum multiplier suffix', '- Ratio 1.4x2.', '- Ratio 1.4x9.'],
+      ['changed comparison second digit', '- Sample size n = 10.', '- Sample size n = 15.'],
+      ['changed comparison lhs variable', '- Significance p = 0.05.', '- Significance q = 0.05.'],
+      ['changed comparison operator', '- Threshold p < 0.05.', '- Threshold p <= 0.05.'],
+      ['changed leading-decimal operator', '- Significance p < .05.', '- Significance p > .05.'],
+      ['changed signed comparison operator', '- Delta < +5%.', '- Delta > +5%.'],
+      ['changed strict equality operator', '- Check x !== 10.', '- Check x === 10.'],
+      ['changed leading-dot sign', '- Drift rate: -.5.', '- Drift rate: +.5.'],
+      ['changed infix range operator', '- Range 10-50%.', '- Range 10+50%.'],
+      ['changed infix arithmetic operator', '- Calc 1.5 * 2.0 s.', '- Calc 1.5 + 2.0 s.'],
+      ['changed scientific exponent', '- Value p falls to 3.05e-5.', '- Value p falls to 3.05e-9.'],
+      ['changed percentile identifier', '- Latency p50 is 4.7 s.', '- Latency p99 is 4.7 s.'],
+      ['changed bare integer in keyword claim', '- Hot-memory hits: 10 of 62.', '- Hot-memory hits: 10 of 99.'],
+      ['changed direction keyword slower->faster', '- Parser runs 3x slower.', '- Parser runs 3x faster.'],
+      ['changed polarity cheaper->pricier', '- Parser is 3x cheaper.', '- Parser is 3x pricier.'],
+      ['changed polarity accuracy->error', '- Accuracy is 95%.', '- Error is 95%.'],
+      ['changed statistic median->mean', '- Median latency is 1.4 s.', '- Mean latency is 1.4 s.'],
+      ['changed statistic median->maximum', '- Median latency is 1.4 s.', '- Maximum latency is 1.4 s.'],
+      ['changed speedup->regression', '- Measured 10% speedup.', '- Measured 10% regression.'],
+      ['changed bound under->over', '- Latency stays under 1.4 s.', '- Latency stays over 1.4 s.'],
+      ['changed sign', '- Delta is -1.4 s.', '- Delta is +1.4 s.'],
+      ['same-line swap p50/p99', '- Latency p50 is 1.2 s, p99 is 9.8 s.', '- Latency p50 is 9.8 s, p99 is 1.2 s.'],
+      ['same-line swap precision/recall', '- Precision 95%, recall 40%.', '- Precision 40%, recall 95%.'],
+      ['same-line swap money tiers', '- Starter: $0, Pro: $99.', '- Starter: $99, Pro: $0.'],
+      ['same-line label swap parsers', 'Parser A takes 1.4 s; Parser B takes 2.4 s.', 'Parser B takes 1.4 s; Parser A takes 2.4 s.'],
+      ['same-line label swap models', 'Model A scored 92% and model B scored 85%', 'Model B scored 92% and model A scored 85%'],
+      ['same-line single-number reattribution', 'Parser A takes 1.4 s and Parser B is untested.', 'Parser A is untested and Parser B takes 1.4 s.'],
+      ['same-line cross-sentence reattribution', 'Parser A takes 1.4 s. Parser B is untested.', 'Parser A is untested. Parser B takes 1.4 s.'],
+      ['prefix currency code swap', '- Plan: EUR 10.00 (monthly)', '- Plan: GBP 10.00 (monthly)'],
+      ['prefix currency per-period change', '- Pro plan: EUR 10.00 per month.', '- Pro plan: EUR 10.00 per day.'],
+      ['scale-word trailing currency swap', '- Revenue: 1.5 million EUR', '- Revenue: 1.5 million GBP'],
+      ['bold dollar per-period change', '- Plan: $**50.00** per month', '- Plan: $**50.00** per day'],
+      ['up-to vs starting-at bound flip', '- Revenue: up to 1.5M €', '- Revenue: starting at 1.5M €'],
+      ['markdown bold direction flip', '3x **slower**', '3x **faster**'],
+      ['markdown bold keyword swap', '**Accuracy** is 95%', '**Error** is 95%'],
+      ['markdown italic statistic swap', '_Median_ latency is 1.4 s', '_Maximum_ latency is 1.4 s'],
+      ['markdown bold unit swap', '1.4 **GB**', '1.4 **TB**'],
+      ['markdown italic unit swap', 'Latency is 1.4 *ms*.', 'Latency is 1.4 *hours*.'],
+      ['markdown bold-italic unit swap', 'Memory is 1.4 ***GB***.', 'Memory is 1.4 ***TB***.'],
+      ['markdown italic scale swap', '1.4 *million* ops', '1.4 *billion* ops'],
+      ['markdown italic per-rate swap', '1.4 MB *per* second', '1.4 MB *per* hour'],
+      ['markdown italic a-period swap', '10% *a* month', '10% *a* day'],
+      ['double-star exponent vs literal', 'Latency is 2**10 ms.', 'Latency is 210 ms.'],
+      ['backtick unit swap', '1.4 `ms`', '1.4 `hours`'],
+      ['backtick number unit swap', '`1.4` ms', '`1.4` hours'],
+      ['operator before backtick number', 'p < `0.05`', 'p > `0.05`'],
+      ['backtick lhs variable swap', '`x` < 0.05', '`y` < 0.05'],
+      ['unary sign before parens', '-(1.4 s)', '+(1.4 s)'],
+      ['unary bang negation before parens', '!(p < 0.05)', '(p < 0.05)'],
+      ['unicode neq vs equiv', 'p ≠ 0.05', 'p ≡ 0.05'],
+      ['unicode ll vs gg', 'p ≪ 0.05', 'p ≫ 0.05'],
+      ['hyphenated pass-rate vs fail-rate', 'Pass-rate is 95%', 'Fail-rate is 95%'],
+      ['per-period unit swap', '1.4 MB per hour', '1.4 MB per second'],
+      ['percent a-period swap', '10% a month', '10% a day'],
+      ['scale word plus unit swap', '1.4 million ms', '1.4 million hours'],
+      ['paren rate denominator swap', '(1.4 s) / request', '(1.4 s) / day'],
+      ['spaced multiplier comparator swap', '3 x better', '3 x worse'],
+      ['cannot vs can negation flip', 'cannot exceed 1.4 s', 'can exceed 1.4 s'],
+      ['contraction negation flip', "doesn't exceed 1.4 s", 'does exceed 1.4 s'],
+      ['polarity verb decreased vs increased', 'Latency decreased by 40%', 'Latency increased by 40%'],
+      ['polarity verb improved vs regressed', 'Throughput improved by 25%', 'Throughput regressed by 25%'],
+      ['polarity false vs true positive', 'False positive rate is 5%', 'True positive rate is 5%'],
+      ['polarity failure vs success rate', 'Failure rate is 5%', 'Success rate is 5%'],
+      ['polarity best vs worst', 'Best latency is 1.4 s', 'Worst latency is 1.4 s'],
+    ];
+    for (const [label, removedLine, addedLine] of mutatedCases) {
+      const res = scanNumbers({ [file]: [addedLine] }, { [file]: [{ removed: [removedLine], added: [addedLine] }] });
+      expect(res.publishes, label).toBe(true);
+      expect(res.claims, label).toBe(1);
+    }
+
+    // Multi-line swaps, table swaps, delete+reattribute, and single-claim cross-row reattributions MUST fail closed.
+    const multiLineMutations: Array<[string, string[], string[]]> = [
+      ['adjacent measurement swap', ['Parser A: 1.4 s', 'Parser B: 2.4 s'], ['Parser A: 2.4 s', 'Parser B: 1.4 s']],
+      ['cross-row label swap', ['Parser A: 1.4 s', 'Parser B: 2.4 s'], ['Parser B: 1.4 s', 'Parser A: 2.4 s']],
+      ['table row swap', ['| Model A | 95% |', '| Model B | 40% |'], ['| Model A | 40% |', '| Model B | 95% |']],
+      ['money tier table swap', ['| Free | $0 |', '| Pro | $99 |'], ['| Free | $99 |', '| Pro | $0 |']],
+      ['delete row and reattribute', ['- Latency target: 1.4 s.', '- Memory target: 256 MB.'], ['- Memory target: 1.4 s.']],
+      ['cross-row label reattribution', ['Parser A: 1.4 s', 'Parser B: untested'], ['Parser A: untested', 'Parser B: 1.4 s']],
+      ['cross-sentence reattribution', ['Parser A takes 1.4 s.', 'Parser B is untested.'], ['Parser A is untested.', 'Parser B takes 1.4 s.']],
+      ['blank-line separated reattribution', ['Parser A takes 1.4 s', '', 'Parser B is untested'], ['Parser A is untested', '', 'Parser B takes 1.4 s']],
+      ['gfm inner-pipe table reattribution', ['Model A | 95% | ok', 'Model B | untested | ok'], ['Model A | untested | ok', 'Model B | 95% | ok']],
+      ['bold-label row reattribution', ['**Parser A**: 1.4 s', '**Parser B**: untested'], ['**Parser A**: untested', '**Parser B**: 1.4 s']],
+      ['fenced json value reattribution', ['```json', '  "modelA": 0.95,', '  "modelB": null', '```'], ['```json', '  "modelA": null,', '  "modelB": 0.95', '```']],
+      ['heading line0 reattribution', ['## Model A (95%)', 'Model B is untested'], ['## Model A is untested', 'Model B (95%)']],
+    ];
+    for (const [label, removed, added] of multiLineMutations) {
+      expect(scanNumbers({ [file]: added }, { [file]: [{ removed, added }] }).publishes, label).toBe(true);
+    }
+    // Non-prose data files never take the single-paragraph reflow fallback.
+    expect(scanNumbers(
+      { 'metrics.json': ['{ "a": null,', '  "b": 1.4 }'] },
+      { 'metrics.json': [{ removed: ['{ "a": 1.4,', '  "b": null }'], added: ['{ "a": null,', '  "b": 1.4 }'] }] },
+    ).publishes).toBe(true);
+
+    // Moving an unchanged number across separate change blocks MUST still count as a claim.
+    const movedBlocks = [
+      { removed: ['- Old latency (1.4 s).'], added: [] },
+      { removed: [], added: ['- New latency (1.4 s).'] },
+    ];
+    expect(scanNumbers({ [file]: ['- New latency (1.4 s).'] }, { [file]: movedBlocks })).toMatchObject({ publishes: true, claims: 1 });
+
+    // Adding a ++-prefixed numeric claim line counts.
+    expect(scanNumbers({ [file]: ['++99% faster'] }, { [file]: [{ removed: [], added: ['++99% faster'] }] })).toMatchObject({ publishes: true, claims: 1 });
+
+    // Missing, wrong-length, or same-length mismatched blocks fail closed to raw added-line scanning.
+    expect(scanNumbers({ [file]: ['(1.4 s)'] }, {})).toMatchObject({ publishes: true, claims: 1 });
+    expect(scanNumbers({ [file]: ['(1.4 s)', '(2.4 s)'] }, { [file]: [{ removed: ['(1.4 s)'], added: ['(1.4 s)'] }] })).toMatchObject({ publishes: true, claims: 2 });
+    expect(scanNumbers({ [file]: ['(2.4 s)'] }, { [file]: [{ removed: ['(1.4 s)'], added: ['(1.4 s)'] }] })).toMatchObject({ publishes: true, claims: 1 });
+
+    // Linear-time safety on 100k-char hostile inputs (including long dot, digit, multi-segment, sentence, paren, and semicolon runs).
+    const hostiles = [
+      'a' + '.'.repeat(100_000) + 'b 1.4 s',
+      '9'.repeat(100_000) + 'a 1.4 s',
+      'x 1 '.repeat(25_000) + '1.4 s',
+      'a'.repeat(100_000) + ' 1.4 s',
+      '1,'.repeat(50_000) + ' 1.4 s',
+      '='.repeat(100_000) + ' 1.4 s',
+      'x. '.repeat(33_333) + '1.4 s',
+      '1,2,'.repeat(25_000) + 'a 1.4 s',
+      '1_2_'.repeat(25_000) + 'a 1.4 s',
+      '('.repeat(50_000) + '1.4 s' + ')'.repeat(50_000),
+      'no; '.repeat(25_000) + '1.4 s',
+      '`'.repeat(50_000) + ' 1.4 s',
+      '` a '.repeat(25_000) + '1.4 s',
+      'hit '.repeat(25_000) + '1.4 s',
+    ];
+    const t0 = performance.now();
+    for (const h of hostiles) expect(scanNumbers({ [file]: [h] }, { [file]: [{ removed: [h], added: [h] }] }).publishes).toBe(false);
+    // gstack-timing-ok: ReDoS and O(N) linear-time regression guard on 100k-char hostile inputs
+    expect(performance.now() - t0).toBeLessThan(2_000);
+  });
+
+  // Value: protects=multi-sentence Markdown bullets with an untouched numeric claim stay plain when unrelated sentences add/reword
+  //   lead-in subjects, semicolons, ordinary words (no/without/only/up), or backticked non-claim UI labels, while mutations inside
+  //   the claim sentence, semicolon qualifiers, unquoted prose counts, data files/tables, or sibling claims fail closed;
+  //   fails_when=whole-line fingerprinting invalidates an untouched claim sentence on unrelated sentence edits, or sentence scoping
+  //   misses same-sentence swaps/negations, semicolon qualifiers, prose counts, data/table edits, inline-formatted claims, or sibling claims;
+  //   seam=scanNumbers(added, blocks)
+  test('sentence-scoped claim signatures keep multi-sentence bullets with untouched claims plain while failing closed on claim-sentence edits and sibling claims', () => {
+    const file = 'STYLE.md';
+    const positiveBullets: Array<[string, string, string]> = [
+      [
+        'lead-in sentence with phones/TV + semicolons in sibling sentences + ordinary words + backticked non-claim UI labels',
+        '- **Live dot:** Pulses gently (1.4 s) while `HOST IS READY`. Shows `1 DEVICE ACTIVE` on phones and TV.',
+        '- **Live dot:** Phones and TV share one status row; no extra banner appears without an active host. Pulses smoothly (1.4 s) while `HOST IS READY`. Only `1 DEVICE ACTIVE` or `NO ITEMS LEFT` lights up; nothing flashes when idle.',
+      ],
+      [
+        'phones/TV already after (1.4 s) while lead-in sentence also mentions phones/TV',
+        '- **Live dot:** Pulses gently (1.4 s) while `HOST IS READY` on phones and TV.',
+        '- **Live dot:** Phones and TV share one indicator; no chip appears without a host. Pulses gently (1.4 s) while `HOST IS READY` on phones and TV. Only `1 DEVICE ACTIVE` or `NO ITEMS LEFT` shows up.',
+      ],
+      [
+        'multiple unrelated sentences rewording no/without/only/up and semicolons around untouched claim sentence',
+        '- **Live dot:** Visible on phones. Gently pulses (1.4 s) while active. Shows `1 DEVICE ACTIVE` when solo.',
+        '- **Live dot:** Visible on phones and TV; no pause chip appears without an active host. Gently pulses (1.4 s) while active. Only `1 DEVICE ACTIVE` or `NO ITEMS LEFT` lights up; stays calm when idle.',
+      ],
+      [
+        'curly-quoted non-claim sentence before untouched claim sentence',
+        '- **Live dot:** Pulses gently (1.4 s) while `HOST IS READY`.',
+        '- **Live dot:** Shows “NO ITEMS LEFT.” Pulses smoothly (1.4 s) while `HOST IS READY`. Only `1 DEVICE ACTIVE` lights up.',
+      ],
+      [
+        'claim keyword inside claim sentence does not greedily bridge into sibling backticked UI label',
+        '- **Live dot:** Pulses at a steady rate (1.4 s) while `HOST IS READY`.',
+        '- **Live dot:** Pulses at a smooth rate (1.4 s) while `HOST IS READY`. Shows `1 DEVICE ACTIVE` when solo.',
+      ],
+    ];
+    for (const [label, removedLine, addedLine] of positiveBullets) {
+      expect(
+        scanNumbers({ [file]: [addedLine] }, { [file]: [{ removed: [removedLine], added: [addedLine] }] }),
+        label,
+      ).toEqual({ publishes: false, claims: 0, fingerprint: 'none' });
+      // Standalone non-claim UI label sentence without (1.4 s) is not a CLAIM on its own.
+      expect(scanNumbers({ [file]: ['Only `1 DEVICE ACTIVE` or `NO ITEMS LEFT` lights up when idle.'] })).toEqual({
+        publishes: false, claims: 0, fingerprint: 'none',
+      });
+    }
+
+    // Two adjacent multi-sentence bullets edited together in one block stay plain.
+    const twoBulletsRemoved = [
+      '- **Live dot:** Pulses gently (1.4 s) while `HOST IS READY`. Shows `1 DEVICE ACTIVE` on phones and TV.',
+      '- **Status pill:** Shows `8/12 CHANNELS ON` while waiting.',
+    ];
+    const twoBulletsAdded = [
+      '- **Live dot:** Phones and TV share one badge; no banner shows without a host. Pulses smoothly (1.4 s) while `HOST IS READY`. Only `1 DEVICE ACTIVE` or `NO ITEMS LEFT` lights up.',
+      '- **Status pill:** Displays `8/12 CHANNELS ON` when idle. No extra chip appears.',
+    ];
+    expect(scanNumbers(
+      { [file]: twoBulletsAdded },
+      { [file]: [{ removed: twoBulletsRemoved, added: twoBulletsAdded }] },
+    )).toEqual({ publishes: false, claims: 0, fingerprint: 'none' });
+
+    // Strict fail-closed negative controls on multi-sentence bullets, data files, tables, and inline formatting.
+    const negativeBullets: Array<[string, string, string, string?]> = [
+      ['changed duration 1.4 s -> 1.5 s inside sentence', '- **Live dot:** Pulses (1.4 s) while active. Shows `1 DEVICE ACTIVE`.', '- **Live dot:** Pulses (1.5 s) while active. Shows `1 DEVICE ACTIVE`.'],
+      ['changed unit s -> ms inside sentence', '- **Live dot:** Pulses (1.4 s) while active.', '- **Live dot:** Pulses (1.4 ms) while active.'],
+      ['added negation no inside claim sentence', '- **Live dot:** Pulses (1.4 s) while active.', '- **Live dot:** No longer pulses (1.4 s) while active.'],
+      ['added bound only inside claim sentence', '- **Live dot:** Pulses (1.4 s) while active.', '- **Live dot:** Only pulses (1.4 s) while active.'],
+      ['added negation without inside claim sentence', '- **Live dot:** Pulses (1.4 s) while active.', '- **Live dot:** Pulses (1.4 s) without delay while active.'],
+      ['added negation not inside claim sentence', '- **Live dot:** Pulses (1.4 s) while active.', '- **Live dot:** Pulses (1.4 s) while active, not idle.'],
+      ['changed negation inside parenthetical semicolon', '- **Live dot:** Pulses gently (no delay; 1.4 s).', '- **Live dot:** Pulses gently (with delay; 1.4 s).'],
+      ['changed negation inside unclosed paren', '- **Live dot:** Pulses (no delay. 1.4 s', '- **Live dot:** Pulses (with delay. 1.4 s'],
+      ['semicolon-qualified statistic median->maximum', 'Median latency was measured; the result is 1.4 s.', 'Maximum latency was measured; the result is 1.4 s.'],
+      ['semicolon-qualified polarity not->always', 'Latency stays 1.4 s; not on cold start.', 'Latency stays 1.4 s; always on cold start.'],
+      ['sibling unquoted prose count claim 10->500', 'Pulses (1.4 s). Tested on 10 devices.', 'Pulses (1.4 s). Tested on 500 devices.'],
+      ['sibling backticked bare count 10->500', 'Pulses (1.4 s). Tested on `10` devices.', 'Pulses (1.4 s). Tested on `500` devices.'],
+      ['prefix abbreviation before capitalized word Min->Max', 'Min. Latency is 1.4 s.', 'Max. Latency is 1.4 s.'],
+      ['prefix abbreviation before currency code Min->Max', 'Min. EUR 10.50', 'Max. EUR 10.50'],
+      ['curly-quoted negation inside claim sentence', 'Pulses (1.4 s), “not” idle.', 'Pulses (1.4 s), “very” idle.'],
+      ['same-sentence subject swap across (1.4 s)', '- **Live dot:** Phones pulse at 1.4 s while TV stays steady.', '- **Live dot:** TV pulses at 1.4 s while phones stay steady.'],
+      ['added 2.0 s claim in another sentence', '- **Live dot:** Pulses (1.4 s) while active.', '- **Live dot:** Pulses (1.4 s) while active. Cooldown takes 2.0 s.'],
+      ['added 50% claim in another sentence', '- **Live dot:** Pulses (1.4 s) while active.', '- **Live dot:** Pulses (1.4 s) while active. Dimmed to 50% when idle.'],
+      ['added 99 ms claim in another sentence', '- **Live dot:** Pulses (1.4 s) while active.', '- **Live dot:** Pulses (1.4 s) while active. Debounce is 99 ms.'],
+      ['added 10 MB claim in another sentence', '- **Live dot:** Pulses (1.4 s) while active.', '- **Live dot:** Pulses (1.4 s) while active. Cache stays 10 MB.'],
+      ['added $5 currency claim in another sentence', '- **Live dot:** Pulses (1.4 s) while active.', '- **Live dot:** Pulses (1.4 s) while active. Plan costs $5.'],
+      ['added €10 currency claim in another sentence', '- **Live dot:** Pulses (1.4 s) while active.', '- **Live dot:** Pulses (1.4 s) while active. Plan costs €10.'],
+      ['added backticked 50% claim in another sentence', '- **Live dot:** Pulses (1.4 s) while active.', '- **Live dot:** Pulses (1.4 s) while active. Badge reads `50%`.'],
+      ['added backticked 2.5 s claim in another sentence', '- **Live dot:** Pulses (1.4 s) while active.', '- **Live dot:** Pulses (1.4 s) while active. Label reads `2.5 s`.'],
+      ['added inline-formatted *99* ms in sibling sentence', 'Pulses (1.4 s).', 'Pulses (1.4 s). *99* ms.'],
+      ['added inline-formatted ***10*** MB in sibling sentence', 'Pulses (1.4 s).', 'Pulses (1.4 s). ***10*** MB.'],
+      ['added adjacent backticked Latency`10 ms` in sibling sentence', 'Pulses (1.4 s).', 'Pulses (1.4 s). Latency`10 ms`.'],
+      ['added adjacent bold Latency**99 ms** in sibling sentence', 'Pulses (1.4 s).', 'Pulses (1.4 s). Latency**99 ms**.'],
+      ['negative exponent 2**-3 ms vs 2-3 ms', 'Latency is 2**-3 ms.', 'Latency is 2-3 ms.'],
+      ['added backticked scientific 1e+5 in sibling sentence', 'Pulses (1.4 s).', 'Pulses (1.4 s). Reads `1e+5`.'],
+      ['added backticked ratio 10:1 in sibling sentence', 'Pulses (1.4 s).', 'Pulses (1.4 s). Ratio `10:1`.'],
+      ['added backticked bound Max: 10 in sibling sentence', 'Pulses (1.4 s).', 'Pulses (1.4 s). Label `Max: 10`.'],
+      ['duplicated (1.4 s) claim sentence', '- **Live dot:** Pulses (1.4 s) while active.', '- **Live dot:** Pulses (1.4 s) while active. Repeats every (1.4 s).'],
+      ['merged two claim sentences into one', 'Phase one takes 1.4 s. Phase two takes 2.4 s.', 'Phase one takes 1.4 s, and phase two takes 2.4 s.'],
+      ['cross-clause keyword+number claim changed', 'The hit rate improved. Target is 10.', 'The hit rate improved. Target is 50.'],
+      ['cross-clause keyword+backtick claim after another claim', 'Pulses (1.4 s) with high hit rate. Target is `10 DEVICES`.', 'Pulses (1.4 s) with high hit rate. Target is `500 DEVICES`.'],
+      ['markdown table cell count 10->999', '| Model A | Pulses (1.4 s). | 10 |', '| Model A | Pulses (1.4 s). | 999 |'],
+      ['json data file count 3->999', '{"latency":"1.4 s","summary":"Fast.","retries":3}', '{"latency":"1.4 s","summary":"Fast.","retries":999}', 'metrics.json'],
+      ['csv data file count 10->999', 'modelA;1.4 s;10', 'modelA;1.4 s;999', 'metrics.csv'],
+    ];
+    for (const [label, removedLine, addedLine, targetFile] of negativeBullets) {
+      const f = targetFile ?? file;
+      const res = scanNumbers({ [f]: [addedLine] }, { [f]: [{ removed: [removedLine], added: [addedLine] }] });
+      expect(res.publishes, label).toBe(true);
+      expect(res.claims, label).toBe(1);
+    }
+  });
 });
 
 describe('planReview', () => {
@@ -478,10 +752,39 @@ describe('planReview', () => {
     expect(gated.skipped).toContain('state-machines (gated by hit rate)');
     expect(planReview(base({ diffLines: 20 })).dispatches.filter(d => d.role === 'specialist').map(d => d.name)).toEqual(['batched']);
   });
-  test('pass 2 reruns the army on the range but not the adversarial or outside voice once Step 11 ran', () => {
+  // Value: protects=R51's second-model read of the final head (GST-4140): code that fixes changed after Step 11 ran is read again
+  //   by the outside voice; fails_when=a code or gate full pass 2 or read-only final review drops the outside voice after
+  //   --adversarial-ran, the read-only review drops the native adversarial, or a light docs or tests diff without numbers gains one; seam=planReview
+  test('pass 2 reruns the army on the range and the outside voice, but not the native adversarial, once Step 11 ran (GST-4140)', () => {
     const p = planReview(base({ adversarialRan: true, history: { fullPasses: 1, last: 'full', fixedBlocking: true } }));
-    expect(p.next.step).toBe('full');
-    expect(roles(p).some(r => r.startsWith('outside-voice') || r.startsWith('adversarial'))).toBe(false);
+    expect([p.next.step, p.stepDepth, p.class]).toEqual(['full', 'standard', 'code']);
+    expect(roles(p).filter(r => r.startsWith('outside-voice') || r.startsWith('adversarial'))).toEqual(['outside-voice:outside-voice:host']);
+    expect(p.skipped).toContain('adversarial-native (run once per invocation)');
+    expect(p.skipped.some(s => s.includes('outside-voice'))).toBe(false);
+  });
+  test('a gate-class pass 2 lists the outside voice again after Step 11 ran (GST-4140)', () => {
+    const p = planReview(base({ gateTagged: 1, adversarialRan: true, history: { fullPasses: 1, last: 'full', fixedBelow: true } }));
+    expect([p.next.step, p.class]).toEqual(['full', 'gate']);
+    expect(roles(p)).toContain('outside-voice:outside-voice:host');
+  });
+  test('the read-only final review of a code or gate diff lists both voices again after Step 11 ran (GST-4140)', () => {
+    for (const o of [{}, { gateTagged: 1 }]) {
+      const p = planReview(base({ ...o, adversarialRan: true, history: { fullPasses: 2, last: 'full', fixedBlocking: true } }));
+      expect([p.next.step, p.next.readOnly]).toEqual(['full', true]);
+      expect(roles(p)).toEqual(expect.arrayContaining(['adversarial-native:adversarial:full', 'outside-voice:outside-voice:host']));
+      expect(p.skipped.some(s => s.includes('run once per invocation'))).toBe(false);
+    }
+    const priorFull = planReview(base({ gateTagged: 1, adversarialRan: true, history: { fullPasses: 0, last: 'none', priorFull: 2 } }));
+    expect([priorFull.next.readOnly, roles(priorFull)]).toEqual([true, expect.arrayContaining(['adversarial-native:adversarial:full', 'outside-voice:outside-voice:host'])]);
+  });
+  test('a pass 2 whose fix range changes no runtime lines keeps the earlier outside read; light docs and tests diffs without numbers never gain one (GST-4140)', () => {
+    const quiet = planReview(base({ adversarialRan: true, history: { fullPasses: 1, last: 'full', fixedBlocking: true, touchedGate: true, rangeRuntimeLines: 0 } }));
+    expect([quiet.next.step, roles(quiet).some(r => r.startsWith('outside-voice'))]).toEqual(['full', false]);
+    expect(quiet.skipped).toContain('outside-voice (run once per invocation: the fix range changes no runtime lines)');
+    for (const paths of [['docs/a.md'], ['test/a.test.ts']]) for (const history of [{ fullPasses: 1, last: 'full', fixedBelow: true }, { fullPasses: 2, last: 'full', fixedBlocking: true }] as const) {
+      const p = planReview(base({ paths, scope: {}, diffLines: 30, adversarialRan: true, history }));
+      expect([paths, history.fullPasses, roles(p).some(r => r.startsWith('outside-voice'))]).toEqual([paths, history.fullPasses, false]);
+    }
   });
   test('a repeat that became code class keeps the adversarial pass Step 11 has not run yet', () => {
     const p = planReview(base({ history: { fullPasses: 1, last: 'full', fixedBlocking: true } }));
@@ -584,12 +887,12 @@ describe('review depth: the matrix', () => {
     const p = planReview(mixed({ perPath: per({ 'test/a.test.ts': 300, 'docs/a.md': 40 }), diffLines: 340 }));
     expect([p.depth, p.runtimeLines, p.dispatches]).toEqual(['light', 0, [{ role: 'specialist', name: 'batched', effort: 'medium', exclude: [':(exclude)docs/a.md'], checklists: ['testing'] }]]);
   });
-  test('runtime 1-50 is light plus one batched specialist: the fixed set, scope picks and the Red Team in one context', () => {
+  test('runtime 1-50 zero-risk code is light plus one batched reliability specialist and reliability native pass', () => {
     const p = planReview(mixed({ perPath: per({ 'src/app.ts': 48, 'test/a.test.ts': 190, 'docs/a.md': 9 }), diffLines: 247 }));
     expect([p.depth, p.runtimeLines]).toEqual(['light', 48]);
     expect(p.dispatches).toEqual([
-      { role: 'specialist', name: 'batched', effort: 'full', exclude: [':(exclude)docs/a.md'], checklists: ['testing', 'security', 'red-team'] },
-      { role: 'adversarial-native', name: 'adversarial', effort: 'full', exclude: [], reason: 'backtest inconclusive (GSTA-147 D5)' },
+      { role: 'specialist', name: 'batched', effort: 'full', exclude: [':(exclude)docs/a.md'], checklists: ['testing', 'reliability'], brief_profile: 'light-reliability' },
+      { role: 'adversarial-native', name: 'adversarial', effort: 'full', exclude: [], reason: 'backtest inconclusive (GSTA-147 D5)', brief_profile: 'light-reliability' },
     ]);
     expect(p.skipped.join('; ')).toContain('red-team (light depth');
     expect(planReview(mixed({ perPath: per({ 'src/app.ts': 48 }), adversarialRan: true, history: { fullPasses: 1, last: 'full', touchedGate: true, fixedBelow: true } })).dispatches.some(d => d.role === 'adversarial-native')).toBe(false);
@@ -699,28 +1002,23 @@ describe('review depth: diff commands and the rules hash', () => {
   });
 });
 
-describe('D6: the scoped second pass after a blocking fix (GSTA-152 PR B)', () => {
-  const r = (p: ReturnType<typeof planReview>) => p.dispatches.map(d => `${d.role}:${d.name}`);
+describe('D6 retired: round 2 after a small blocking fix is a full pass, never a scoped one (GSTA-152 PR B, GST-3562 part 3)', () => {
+  // Value: protects=Captain GStack Minder's 2026-11-24 ruling: after a blocking fix in round 1, round 2 is a full pass on the range planned through the normal manifest, keeping every reader main's scoped pass ran (the full-effort Red Team that excludes nothing, the native adversarial on a range with runtime lines, pending Step 11 voices, forced specialists, the outside voice when numbers changed) and dispatching no fix-check; fails_when=a scoped step or a fix-check dispatch returns, or the full round 2 drops one of those readers;
+  //   why_new=GST-3562 part 3 (the scoped pass's fix-check ran outside the pass record, so its reply never reached verify or judge); seam=planReview; no_claim=what the readers find
   const fixed = (rangeRuntimeLines: number | null | undefined, o: Partial<PlanInput['history']> = {}): PlanInput['history'] => ({ fullPasses: 1, last: 'full', fixedBlocking: true, rangeRuntimeLines, ...o });
   // gstack-evals#19: a standard diff, pass 1 fixed one CRITICAL from a QA probe, the fix range was 3 files +18/-6 of runtime.
   const n19 = (o: Partial<PlanInput> = {}) => mixed({ perPath: per({ 'src/a.ts': 300, 'src/b.ts': 100, 'src/c.ts': 60, 'test/a.test.ts': 80 }), diffLines: 540, scope: { SCOPE_BACKEND: 'true' }, history: fixed(24), adversarialRan: true, ...o });
+  const fixCheck = (p: ReturnType<typeof planReview>) => p.dispatches.some(d => d.role === 'fix-check');
 
-  test('the #19 shape plans one fix-check, the Red Team and the native adversarial pass, not the specialist army', () => {
-    const before = planReview(n19({ history: { fullPasses: 1, last: 'full', fixedBlocking: true } }));
-    expect(before.next.step).toBe('full');
-    expect(roles(before)).toEqual(['specialist:batched:medium', 'red-team:red-team:full']);
+  test('the #19 shape plans a full pass with the full-effort Red Team and the native adversarial again, never a fix-check', () => {
     const p = planReview(n19());
-    expect(p.next.step).toBe('scoped');
-    expect(p.next.reason).toContain('24 runtime lines');
-    expect(r(p)).toEqual(['fix-check:fix-check', 'red-team:red-team', 'adversarial-native:adversarial']);
-    expect(p.dispatches.every(d => d.effort === 'full' && d.exclude.length === 0)).toBe(true);
+    expect(p.next).toMatchObject({ step: 'full', keepReader: true, rangeReaders: true, reason: expect.stringContaining('24 runtime lines in the fix range: full pass on the range, never a scoped pass') });
+    expect(roles(p)).toEqual(['specialist:batched:medium', 'red-team:red-team:full', 'adversarial-native:adversarial:full', 'outside-voice:outside-voice:host']);
+    expect(fixCheck(p)).toBe(false);
+    expect(p.dispatches.some(d => d.role === 'red-team' && d.effort === 'full' && d.exclude.length === 0)).toBe(true);
   });
-  test('Step 11 voices that have not run yet stay listed, as on a full pass 2', () => {
-    const p = planReview(n19({ adversarialRan: false }));
-    expect(r(p)).toEqual(['fix-check:fix-check', 'red-team:red-team', 'adversarial-native:adversarial', 'outside-voice:outside-voice']);
-    expect(p.skipped).toContain('specialists (scoped pass)');
-    expect(planReview(n19()).skipped).toEqual(expect.arrayContaining(['specialists (scoped pass)', 'outside-voice (scoped pass)']));
-    expect(planReview(n19({ force: ['security'] })).skipped).toContain('specialists (scoped pass; forced ones dispatched)');
+  test('Step 11 voices that have not run yet stay listed, as on any full pass 2', () => {
+    expect(roles(planReview(n19({ adversarialRan: false })))).toEqual(['specialist:batched:medium', 'red-team:red-team:full', 'adversarial-native:adversarial:full', 'outside-voice:outside-voice:host']);
   });
   test.each([
     ['full depth (a gate tag)', { gateTagged: 1 }],
@@ -736,25 +1034,36 @@ describe('D6: the scoped second pass after a blocking fix (GSTA-152 PR B)', () =
     expect(p.dispatches.some(d => d.role === 'specialist')).toBe(true);
   });
   test('a force-included specialist and changed published numbers keep their reviewers', () => {
-    expect(r(planReview(n19({ force: ['security'] })))).toEqual(['fix-check:fix-check', 'specialist:security', 'red-team:red-team', 'adversarial-native:adversarial']);
+    expect(batch(planReview(n19({ force: ['security'] })))).toContain('security');
     const numbers = scanNumbers({ 'docs/bench.md': ['3x faster'] });
-    expect(r(planReview(n19({ numbers, reviewedNumbers: 'old' })))).toContain('outside-voice:outside-voice (numbers changed)');
-    expect(r(planReview(n19({ numbers, reviewedNumbers: numbers.fingerprint })))).not.toContain('outside-voice:outside-voice (numbers changed)');
+    expect(roles(planReview(n19({ numbers, reviewedNumbers: 'old' })))).toContain('outside-voice:outside-voice:host');
+    expect(roles(planReview(n19({ numbers, reviewedNumbers: numbers.fingerprint })))).not.toContain('outside-voice:outside-voice (numbers changed):host');
   });
-  test('150 is scoped, 151 is full, and a docs-only range is scoped without the native adversarial pass', () => {
+  // Value: protects=main's scoped pass dispatched a forced specialist on its own with no exclusion, so a forced checklist keeps reading the docs and outputs the batched reader would exclude; fails_when=a docs-only blocking fix with --force security plans a batched security reader that excludes the docs it should read;
+  //   why_new=GST-3562 part 3 round-1 review (the forced security checklist read nothing on a docs-only fix); seam=planReview; no_claim=what the reader finds
+  test('a docs-only blocking fix with a forced specialist keeps its paths: the batched specialist carries it and excludes nothing', () => {
+    const p = planReview(mixed({ perPath: per({ 'docs/a.md': 40 }), diffLines: 40, history: fixed(0), adversarialRan: true, force: ['security'] }));
+    expect(p.next).toMatchObject({ step: 'full', rangeReaders: true });
+    const spec = p.dispatches.filter(d => d.role === 'specialist');
+    expect(spec.map(d => [d.name, d.checklists, d.exclude])).toEqual([['batched', ['security'], []]]);
+    const unforced = planReview(mixed({ perPath: per({ 'docs/a.md': 40, 'src/a.ts': 20 }), diffLines: 60, history: fixed(0), adversarialRan: true }));
+    expect(unforced.dispatches.find(d => d.role === 'specialist')!.exclude).not.toEqual([]);
+  });
+  test('150 and 151 are both full; a range with no runtime lines keeps the Red Team without the native adversarial after Step 11', () => {
     expect(SCOPED_RANGE_LINES).toBe(150);
-    expect(planReview(n19({ history: fixed(150) })).next.step).toBe('scoped');
-    expect(planReview(n19({ history: fixed(151) })).next.step).toBe('full');
+    expect(planReview(n19({ history: fixed(150) })).next).toMatchObject({ step: 'full', rangeReaders: true });
+    const wide = planReview(n19({ history: fixed(151) }));
+    expect([wide.next.step, wide.next.rangeReaders, fixCheck(wide)]).toEqual(['full', undefined, false]);
     const docs = planReview(n19({ history: fixed(0) }));
-    expect(docs.next.step).toBe('scoped');
-    expect(r(docs)).toEqual(['fix-check:fix-check', 'red-team:red-team']);
+    expect([docs.next.step, fixCheck(docs)]).toEqual(['full', false]);
+    expect(roles(docs)).toEqual(['specialist:batched:medium', 'red-team:red-team:full']);
   });
-  test('a light diff with a fixed blocker gets the scoped set: the raise adds the Red Team, never the standard army', () => {
+  test('a light diff with a fixed blocker gets the full pass at standard: the raise adds the Red Team', () => {
     const p = planReview(mixed({ perPath: per({ 'src/app.ts': 30 }), history: fixed(12), adversarialRan: true }));
-    expect(p.next.step).toBe('scoped');
-    expect(r(p)).toEqual(['fix-check:fix-check', 'red-team:red-team', 'adversarial-native:adversarial']);
+    expect([p.next.step, p.stepDepth, fixCheck(p)]).toEqual(['full', 'standard', false]);
+    expect(roles(p)).toEqual(['specialist:batched:medium', 'red-team:red-team:full', 'adversarial-native:adversarial:full', 'outside-voice:outside-voice:host']);
   });
-  test('the scoped pass counts toward the cap: a fix after it gets the read-only full review, and a blocker it leaves stops for the owner', () => {
+  test('the full round 2 counts toward the cap: a fix after it gets the read-only full review, a blocker it leaves stops for the owner, and an old scoped row still counts as a round', () => {
     expect(nextStep(fixed(10, { fullPasses: FULL_PASS_CAP }), 'standard')).toMatchObject({ step: 'full', reason: expect.stringContaining('read-only final review (R51)') });
     expect(nextStep({ fullPasses: FULL_PASS_CAP, last: 'full', blockingOpen: true, rangeRuntimeLines: 10 }, 'light').step).toBe('stop');
     const at = (m: number) => new Date(Date.UTC(2026, 9, 28, 10, m)).toISOString();
@@ -767,14 +1076,14 @@ describe('D6: the scoped second pass after a blocking fix (GSTA-152 PR B)', () =
     expect(s.fix_checks).toBeUndefined();
     expect(s.dispatches).toEqual({ specialist: 1, 'adversarial-native': 2, 'fix-check': 1, 'red-team': 1 });
   });
-  test('nextStep without a depth keeps the full pass (planReview is where depth is known)', () => {
-    expect(nextStep(fixed(10)).step).toBe('full');
-    expect(nextStep(fixed(10), 'full').step).toBe('full');
-    expect(nextStep(fixed(10), 'standard').step).toBe('scoped');
+  test('nextStep never plans a scoped step: without a depth, at full and below full', () => {
+    for (const d of [undefined, 'full', 'standard', 'light'] as const) expect(nextStep(fixed(10), d).step).toBe('full');
+    expect(nextStep(fixed(10), 'standard').rangeReaders).toBe(true);
+    expect(nextStep(fixed(10), 'full').rangeReaders).toBeUndefined();
   });
-  test('REVIEW_PLAN prints the chosen step and its reason', () => {
+  test('REVIEW_PLAN prints the full step and its reason', () => {
     const line = reviewPlanLine(planReview(n19()), 2);
-    expect(line).toMatch(/^REVIEW_PLAN: class=code pass=2 next=scoped dispatches=3 numbers=no fingerprint=none reason="[^"]*24 runtime lines[^"]*"$/);
+    expect(line).toMatch(/^REVIEW_PLAN: class=code pass=2 next=full dispatches=\d+ numbers=no fingerprint=none reason="[^"]*24 runtime lines[^"]*never a scoped pass[^"]*"$/);
     expect(reviewPlanLine(planReview(n19({ history: fixed(151) })), 2)).toContain('reason="a blocking finding was fixed');
   });
   test('DEPTH_RULES changes when the scoped-range constant does', () => {
@@ -791,14 +1100,12 @@ describe('D6: the scoped second pass after a blocking fix (GSTA-152 PR B)', () =
       expect(res.stdout.trim()).not.toBe(DEPTH_RULES);
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
-  test('consumers name the scoped step: the Step 9 template and the transitions table', () => {
+  test('consumers name the full round 2: the Step 9 template and the transitions table', () => {
     const tmpl = fs.readFileSync(path.join(ROOT, 'ship/sections/review-army.md.tmpl'), 'utf8');
     expect(tmpl).toContain('--range-base $PASS_HEAD');
-    expect(tmpl).toContain('`scoped` is 3 too.');
-    expect(tmpl).toContain('"scope":"scoped"');
     expect(tmpl).toContain('raised_by');
     const policy = fs.readFileSync(path.join(ROOT, 'docs/review-policy.md'), 'utf8');
-    expect(policy).toContain('| a full pass that fixed a blocking finding, below the cap, on a diff below full depth with a fix range of at most 150 runtime lines | scoped pass on the range |');
+    expect(policy).toContain('| a full pass that fixed a blocking finding, below the cap, on a diff below full depth with a fix range of at most 150 runtime lines | full pass on the range (never a scoped pass, GST-3562)');
   });
 });
 
