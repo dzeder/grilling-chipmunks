@@ -6,13 +6,15 @@
 above 0 the plan lists it beside the batched specialist), print `ADVERSARIAL: skipped (review plan)`;
 with neither line, take decision 3 of Finish the adversarial phase. The native pass takes its line's
 `checklists=` and `classes=` as render flags and runs on its `model=` (`lane`: yours). On `DISPATCH: targeted`, also run the targeted reader
-(`gstack-review-dispatch render --role targeted --classes <TARGETED classes> --base <base> --diff-base <merge base>`, the merge base on every pass, never RANGE_BASE) like the voices; `verify --targeted-out .gstack/tmp/targeted.json` feeds the receipt's `--review-targeted`. Under a token cap,
+(`gstack-review-dispatch render --role targeted --classes <TARGETED classes> --base <base> --diff-base <merge base>`, the merge base on every pass, never RANGE_BASE) like the voices; `verify --targeted-out .gstack/tmp/targeted.json` feeds the receipt's `--review-targeted`. Collect the outside voice with `--native-model <your model id>`, and add `--outside-voice-out .gstack/tmp/outside-voice.json` to every `verify`, for the receipt's `--outside-voice`. Under a token cap,
 reserve the planned voices as one batch (`gstack-ship-budget check --next dispatch:<roles>`)
 and add `--reservation <id>` to the `--start adversarial-review` call below.
-After `NEXT: voices` (gate class: Step 11 before any stop), Finish the adversarial phase takes neither
+After `NEXT: voices` before a stop (gate class: Step 11 before any stop), Finish the adversarial phase takes neither
 decision 2 nor 3: rerun Step 9's repeat decision with `--adversarial-ran` (a queued blocking finding as
 `--blocking-open`); its `NEXT:` stands: only `stop` (Step 9.4's decision 2)
-or a granted fix-check (item 3.5, then Step 11.5) follows voices.
+follows voices, or a `fix-check` from a grant recorded before GST-3562 (item 3.5, then Step 11.5).
+After `NEXT: voices` whose reason says `before the loop is done`, Finish the adversarial phase applies its decisions as after `NEXT: done`:
+queued fixes take decision 2 (Step 9's plan keeps the round cap), and none take decision 3; later plans pass `--adversarial-ran`.
 
 ## Step 11: Adversarial review
 
@@ -157,12 +159,13 @@ cat "$_OUTSIDE_TMP/text" 2>/dev/null || tail -n 20 "$_OUTSIDE_TMP/events"
 cat "$_OUTSIDE_TMP/stderr" >&2 || { [ "$_OUTSIDE_EXIT" -ne 0 ] || _OUTSIDE_EXIT=1; }
 _OUTSIDE_RC=0
 bun --no-env-file --config=/dev/null "$HOME/.claude/skills/gstack/lib/outside-review-result.ts" --label 'Codex outside review' --exit "$_OUTSIDE_EXIT" --stderr "$_OUTSIDE_TMP/stderr" --events "$_OUTSIDE_TMP/events" review "$_OUTSIDE_TMP/text" || _OUTSIDE_RC=$?
+_OUTSIDE_ID="model=$_CODEX_SEL family=$("$HOME/.claude/skills/gstack/bin/gstack-outside-voice" family "$_CODEX_SEL" 2>/dev/null || echo unknown)"
 case "$_OUTSIDE_RC" in
   0|3) ;;
-  4) echo 'OUTSIDE_STATUS: unverified provider=codex host=claude'; exit 4 ;;
+  4) echo "OUTSIDE_STATUS: unverified provider=codex host=claude $_OUTSIDE_ID"; exit 4 ;;
   *) [ "$_OUTSIDE_EXIT" -ne 0 ] && exit "$_OUTSIDE_EXIT"; exit 1 ;;
 esac
-echo 'OUTSIDE_STATUS: completed provider=codex host=claude'
+echo "OUTSIDE_STATUS: completed provider=codex host=claude $_OUTSIDE_ID"
 ```
 
 Use Bash `timeout: 600000`; show the full response in a `tool-output` fence. Require successful execution and valid markers. Refusal, empty/malformed output, missing score/severity/completion markers, timeout or CLI failure means `outside_status: unavailable`. P0/P1 findings block like native ones; `OUTSIDE_STATUS: unverified` is missing coverage. A dispatched native pass runs once either way; outside output cannot complete it. After either outcome, delete only your private prompt; scratch cleanup is automatic.
@@ -217,12 +220,13 @@ cat "$_OUTSIDE_TMP/text" 2>/dev/null || tail -n 20 "$_OUTSIDE_TMP/events"
 cat "$_OUTSIDE_TMP/stderr" >&2 || { [ "$_OUTSIDE_EXIT" -ne 0 ] || _OUTSIDE_EXIT=1; }
 _OUTSIDE_RC=0
 bun --no-env-file --config=/dev/null "$HOME/.claude/skills/gstack/lib/outside-review-result.ts" --label 'Codex outside review' --exit "$_OUTSIDE_EXIT" --stderr "$_OUTSIDE_TMP/stderr" --events "$_OUTSIDE_TMP/events" structured "$_OUTSIDE_TMP/text" || _OUTSIDE_RC=$?
+_OUTSIDE_ID="model=$_CODEX_SEL family=$("$HOME/.claude/skills/gstack/bin/gstack-outside-voice" family "$_CODEX_SEL" 2>/dev/null || echo unknown)"
 case "$_OUTSIDE_RC" in
   0|3) ;;
-  4) echo 'OUTSIDE_STATUS: unverified provider=codex host=claude'; exit 4 ;;
+  4) echo "OUTSIDE_STATUS: unverified provider=codex host=claude $_OUTSIDE_ID"; exit 4 ;;
   *) [ "$_OUTSIDE_EXIT" -ne 0 ] && exit "$_OUTSIDE_EXIT"; exit 1 ;;
 esac
-echo 'OUTSIDE_STATUS: completed provider=codex host=claude'
+echo "OUTSIDE_STATUS: completed provider=codex host=claude $_OUTSIDE_ID"
 ```
 
 Use Bash `timeout: 600000`; show the full response in a `tool-output` fence. Require successful execution and valid markers. Refusal, empty/malformed output, missing score/severity/completion markers, timeout or CLI failure means `outside_status: unavailable`. P0/P1 findings block like native ones; `OUTSIDE_STATUS: unverified` is missing coverage. A dispatched native pass runs once either way; outside output cannot complete it. After either outcome, delete only your private prompt; scratch cleanup is automatic.

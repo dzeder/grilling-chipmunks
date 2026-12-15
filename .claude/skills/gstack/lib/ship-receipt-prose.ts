@@ -7,12 +7,11 @@
  */
 import { APPROVALS_FOOTER_END, APPROVALS_TABLE_HEADER } from './approval-record';
 import { RECEIPT_FENCE } from './ship-receipt';
-import { parseReviewLoopException, reviewLoopExceptionLine } from './ship-receipt-depth';
 import { docsExceptionLine, parseReceiptDocs } from './ship-receipt-docs';
-import { ruledNoteText, type RuledNote } from './ruled-notes';
+import { bodyLineText, ruledNoteText, type RuledNote } from './ruled-notes';
 import { gateDispositionText, type GateDisposition } from './gate-dispositions';
 import { laneExceptionBodyLines } from './test-lane-exception';
-import { VISIBLE_CHARS, VISIBLE_LINES, visibleOpening } from './pr-body-shape';
+import { sectionStart, VISIBLE_CHARS, VISIBLE_LINES, visibleOpening } from './pr-body-shape';
 
 export interface ProseClaim { field: string; prose: number; receipt: number }
 export interface ProseCheck { checked: number; mismatches: ProseClaim[] }
@@ -62,16 +61,18 @@ function withoutFences(body: string): string {
 }
 
 /**
- * The body without its opening, the lines above its first `<details>` fold (after closed fences are gone): R76 keeps that
+ * The body without its opening, the lines above its first `<details>` fold or `## ` section, such as one a repository keeps open
+ * (after closed fences are gone; one inside an HTML comment does not count): R76 keeps that
  * part to what changed for a user, why and what to do, so a number there is the subject of the PR (`58 fixed with gstack`,
  * a published result), never one of its receipt counters. A body with no fold, or an opening longer than R76 allows
  * (VISIBLE_LINES lines, VISIBLE_CHARS characters, measured on the body before its fences collapse, as the PR body shape check measures it), is checked whole.
  */
-function withoutOpening(body: string, unfenced: string): string {
+function withoutOpening(raw: string, rawUnfenced: string): string {
+  const [body, unfenced] = [raw, rawUnfenced].map(t => t.replace(/\r\n?/g, '\n')) as [string, string];
   const lines = body.split(/(?<=\n)/);
-  const fold = lines.findIndex(l => /^ {0,3}<details\b/i.test(l));
-  if (fold <= 0) return body;
-  const opening = visibleOpening(unfenced);
+  const fold = sectionStart(body);
+  if (fold <= 0 || !lines.some(l => /^ {0,3}<details\b/i.test(l))) return body;
+  const opening = visibleOpening(unfenced.split(/(?<=\n)/).slice(0, Math.max(0, sectionStart(unfenced))).join(''));
   return opening.length > VISIBLE_LINES || [...opening.join('\n')].length > VISIBLE_CHARS ? body : '(opening)\n' + lines.slice(fold).join('');
 }
 
@@ -112,25 +113,23 @@ function withoutApprovalsBlocks(body: string): string {
 }
 
 /**
- * The body without the exception lines the receipt's own exceptions require: the `Review-loop exception: …` line
- * (GST-977), the `Documentation exception: …` line (GST-983) and each `Ruled note: …`, `Gate disposition: …`, `Mechanical retake: …` and `Test-lane exception: …` line (GST-1537, GST-2491, GST-1560, GST-1595). write and the receipt check want each word for word,
+ * The body without the exception lines the receipt's own exceptions require: the `Documentation exception: …` line (GST-983) and each `Ruled note: …`, `Gate disposition: …`, `Mechanical retake: …` and `Test-lane exception: …` line (GST-1537, GST-2491, GST-1560, GST-1595). write and the receipt check want each word for word,
  * and each quotes the owner's reason (`outside 1 and 2 skip detector`), not this PR's counters. Only a line whose
- * trimmed text is a rendered line, the test write applies, is left out; the same words inside a longer line stay
+ * trimmed text is a rendered line (a ruled note also as a `- ` or `* ` list item, bodyLineText), the test write applies, is left out; the same words inside a longer line stay
  * prose. A marker line takes its place so the text on either side never joins into a claim.
  */
 function withoutExceptionLines(body: string, receipt: Record<string, unknown>): string {
   const lines = new Set<string>();
-  const loop = receipt.review_loop_exception === undefined ? undefined : parseReviewLoopException(receipt.review_loop_exception);
-  if (loop?.ok) lines.add(reviewLoopExceptionLine(loop.exception));
+  const ruled = new Set<string>();
   const docs = receipt.docs === undefined ? undefined : parseReceiptDocs(receipt.docs);
   const docsLine = docs?.ok ? docsExceptionLine(docs.docs) : null;
   if (docsLine) lines.add(docsLine);
-  if (Array.isArray(receipt.ruled_notes)) for (const n of receipt.ruled_notes) lines.add(`Ruled note: ${ruledNoteText(n as RuledNote)}`);
+  if (Array.isArray(receipt.ruled_notes)) for (const n of receipt.ruled_notes) ruled.add(`Ruled note: ${ruledNoteText(n as RuledNote)}`);
   if (Array.isArray(receipt.gate_dispositions)) for (const d of receipt.gate_dispositions) lines.add(`Gate disposition: ${gateDispositionText(d as GateDisposition)}`);
   if (Array.isArray(receipt.mechanical)) for (const l of receipt.mechanical) if (typeof l === 'string') lines.add(l);
   for (const l of laneExceptionBodyLines(receipt.ci_carried)) lines.add(l);
-  if (!lines.size) return body;
-  return body.split(/(?<=\n)/).map(l => (lines.has(l.trim()) ? '(exception line)\n' : l)).join('');
+  if (!lines.size && !ruled.size) return body;
+  return body.split(/(?<=\n)/).map(l => (lines.has(l.trim()) || ruled.has(bodyLineText(l)) ? '(exception line)\n' : l)).join('');
 }
 
 /**

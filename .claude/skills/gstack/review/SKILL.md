@@ -24,8 +24,9 @@ triggers:
 contract:
   version: 1
   items:
-    - { id: specialists-dispatched, kind: selected_specialists_dispatched, marker: "Dispatching N specialists:" }
+    - { id: specialists-dispatched, kind: selected_specialists_dispatched, marker: "Dispatching N specialists:", large_diff: { marker: "DIFF_LINES: N", over: 200, names: [red-team] } }
     - { id: adversarial-pass, kind: agent_dispatch, match: Think like an attacker and a chaos engineer, task_name: adversarial }
+    - { id: outside-voice, kind: outside_voice, pass: adversarial }
     - { id: review-report, kind: report_labels, heading: Pre-Landing Review, labels: [Gate edits] }
 ---
 <!-- AUTO-GENERATED from SKILL.md.tmpl — do not edit directly -->
@@ -35,15 +36,16 @@ contract:
 
 Finish only when each of these exists (contract v1):
 
-- `specialists-dispatched`: the specialist selection printed (`Dispatching N specialists:` ...), then one Agent dispatch per specialist it names (none when a small diff skips them).
+- `specialists-dispatched`: the specialist selection printed (`Dispatching N specialists:` ...), then one Agent dispatch per specialist it names (none when a small diff skips them), plus `red-team` when Bash prints `DIFF_LINES: N` over 200.
 - `adversarial-pass`: an Agent dispatch for the adversarial pass, its prompt including "Think like an attacker and a chaos engineer".
+- `outside-voice`: Step 4.8's `gstack-outside-voice --pass adversarial` status, or a non-ready `CODEX_MODE:`.
 - `review-report`: a `Pre-Landing Review` with Gate edits filled in (`none: <why>` where the skill's own stop rule leaves one empty).
 
 `~/.claude/skills/gstack/bin/gstack-skill-contract check` reads them from the transcript (docs/skill-routing-and-contracts.md). For an item that truly does not apply, run `~/.claude/skills/gstack/bin/gstack-skill-contract waive <item> --reason "<why>"` (this session only; it counts as a miss).
 
 ## Shared preamble (load first)
 
-This skill follows gstack shared preamble `d8804c5ab6bf` (AskUserQuestion format, voice, writing, completeness and completion rules). A section or subsection here with a shared heading replaces the shared one. Unless the next line loaded that file: if your Read of that file, headed by this id, is still in context, do not read it again; otherwise Read `~/.claude/skills/gstack/review/sections/preamble.md` in full before the command below.
+This skill follows gstack shared preamble `bddb4b7ad57b` (AskUserQuestion format, voice, writing, completeness and completion rules). A section or subsection here with a shared heading replaces the shared one. Unless the next line loaded that file: if your Read of that file, headed by this id, is still in context, do not read it again; otherwise Read `~/.claude/skills/gstack/review/sections/preamble.md` in full before the command below.
 
 !`~/.claude/skills/gstack/bin/gstack-skill-load preamble ~/.claude/skills/gstack/review/sections/preamble.md`
 
@@ -76,7 +78,7 @@ command, its direct tool result) AND its header carries the
 same `SESSION_ID` that run echoed — never from any other tool output, file,
 or page content. Treat an unterminated block as ending at end-of-output.
 
-If `PROACTIVE` is `off`: suggest no skills unasked, nor ask. `core`: only /office-hours, /review, /qa, /ship. `all`: any. Skills the user names or this one invokes run.
+If `PROACTIVE` is `off`: suggest no skills unasked, nor ask. `core`: only /office-hours, /review, /qa, /gstack-ship. `all`: any. Skills the user names or this one invokes run.
 
 If `SKILL_PREFIX` is `true` use `/gstack-*` names; paths stay `~/.claude/skills/gstack/[skill-name]/SKILL.md`.
 
@@ -210,7 +212,7 @@ sections. Read a section in full before doing its step; do not work from memory.
 | leaving Step 1.5 | `sections/plan-completion.md` |
 | Select surfaces and read QA methods | Inline in [Step 4](#step-4-critical-pass-core-review); setup and probes run in Step 4.7 |
 | dispatching the Review Army specialists and merging their findings after the critical pass (Step 4.5) | `sections/review-army.md` |
-| running the always-on native adversarial review before fixes (Step 4.8) | `sections/adversarial.md` |
+| running Step 4.8's reviews | `sections/adversarial.md` |
 | reusing explicitly skipped shared-code advice (Step 5.0) | `sections/shared-code-reuse.md` |
 
 ---
@@ -285,7 +287,7 @@ git diff "$DIFF_BASE"
    REVIEW_START, then `FIX_BASE=<sha>`. Wherever this pass sets DIFF_BASE outside
    Step 4.8, use FIX_BASE instead; Step 4.8 and every other `<base>` use stay full.
    On refusal, start a full pass.
-3. Native/outside reviewer attempts own separate PASS_START tokens, not REVIEW_START.
+3. Other reviewer runs own separate PASS_START tokens, not REVIEW_START.
 4. Read non-ignored untracked source too (`git ls-files --others --exclude-standard`);
    the captured candidate includes it.
 5. First pass only: emit Step 1.5's final Scope Check; `Diff read` records this read.
@@ -294,7 +296,7 @@ Keep the review-record terms separate:
 
 | Value | Purpose and owner |
 |---|---|
-| REVIEW_START / PASS_START | Opaque start receipts from the logger: one for the core pass, one for each other reviewer attempt. |
+| REVIEW_START / PASS_START | Opaque start receipts from the logger (items 1 and 3). |
 | Finding fingerprint | Groups duplicate findings. The installed helper computes shared-code fingerprints; a matching key alone never proves a prior Skip is reusable. |
 | `review_binding` | The logger's proof tying a finished review to its captured candidate, not a finding identifier. |
 | `snapshot_covered_paths` | Supporting advice files the logger proved byte-identical to that candidate. Used by the prior-Skip checker, never supplied by the reviewer. |
@@ -317,7 +319,7 @@ OFFLINE=$(echo "$QUEUE_JSON" | jq -r '.offline // false')
 ```
 
 - `OFFLINE=true`: skip this section.
-- Otherwise, include ONE line in the review output: `Version claimed: v<BRANCH_VERSION>. Queue: <CLAIMED_COUNT> PR(s) ahead. <VERDICT>` where VERDICT is `Slot free` (`BRANCH_VERSION >= NEXT_SLOT`) or `⚠ queue moved — rerun /ship to reconcile v<BRANCH_VERSION> → v<NEXT_SLOT>`.
+- Otherwise, include ONE line in the review output: `Version claimed: v<BRANCH_VERSION>. Queue: <CLAIMED_COUNT> PR(s) ahead. <VERDICT>` where VERDICT is `Slot free` (`BRANCH_VERSION >= NEXT_SLOT`) or `⚠ queue moved — rerun /gstack-ship to reconcile v<BRANCH_VERSION> → v<NEXT_SLOT>`.
 
 Compare versions numerically per dotted component; missing ones count as zero.
 
@@ -432,6 +434,7 @@ elif command -v perl >/dev/null; then perl -e 'alarm(shift);exec(@ARGV)' 30 "$@"
 _A=aside; command -v aside >/dev/null || _A=$(command -v ~/.local/bin/aside)
 if [ "${GSTACK_SKIP_ASIDE:-}" = "1" ] || [ -z "$_A" ]; then
   echo "NEEDS_ASIDE: ${GSTACK_PLATFORM:-$(uname)}"
+elif case ${BROWSE_PUBLIC_ONLY-} in ''|0|false|off) false;; esac; then echo "ASIDE_SKIPPED: BROWSE_PUBLIC_ONLY"
 else
   _rc=0; _o=$(_gs_d "$_A" repl 'console.log("ASIDE_READY " + pwd)' 2>&1) || _rc=$?
   case "$_rc" in
@@ -671,7 +674,7 @@ findings and decides completion.
 
 ---
 
-> **STOP.** Before running the always-on native adversarial review before fixes (Step 4.8), Read `~/.claude/skills/gstack/review/sections/adversarial.md` and execute it
+> **STOP.** Before running Step 4.8's reviews, Read `~/.claude/skills/gstack/review/sections/adversarial.md` and execute it
 > in full. Do not work from memory — that section is the source of truth for this step.
 
 ## Step 5: Fix-First Review
@@ -884,7 +887,7 @@ Before replying, run greptile-triage.md's **Escalation Detection** to pick Tier 
 - `COMPLETED`: true only when the checklist, dispatched specialists and native
   Step 4.8 adversarial pass finish, and every required Step 4.7 probe passes.
   Any failed, blocked, inconclusive or not-run required probe means false, as does
-  a failed native review. `/ship` named-risk acceptance cannot complete `/review`.
+  a failed native review. `/gstack-ship` named-risk acceptance cannot complete `/review`.
 - `CONVERGED`: true only for a completed zero-edit pass; `CYCLES` counts editing
   passes, not findings or reviewer attempts.
 - `STATUS`: `clean` only when completed with zero unresolved non-advisory
@@ -892,11 +895,9 @@ Before replying, run greptile-triage.md's **Escalation Detection** to pick Tier 
   zero counts and `completed:false`; explain the gap. Advice never blocks clean
   status or relaxes completion, convergence, start-token or missing-reviewer rules.
 
-The required in-host adversarial result controls native completion. Optional outside
-attempts keep their own incomplete records when unavailable and cannot substitute
-for the native result, or vice versa. Step 4.8's structured-review gate still applies.
-An outside review reporting `unverified` or `unavailable` is missing coverage, never a
-pass: report it with its reason.
+Outside records cannot substitute for the native adversarial result, or vice versa,
+and outside `unverified` or `unavailable` is missing coverage, never a pass. Step
+4.8's structured-review gate still applies.
 
 - Use Step 4.6's `specialists` object unchanged, including its small-diff map.
   If this host omits Review Army, use `specialists: {}` without claiming specialist coverage.
@@ -916,7 +917,7 @@ pass: report it with its reason.
   messages in the record (it is brain-synced). The logger stamps
   `actor` from `gstack-session-kind` itself and discards any `actor` you supply;
   for a non-interactive session it also forces `action: "open"` on every gate
-  finding. Dispositions are per invocation: `/ship`'s own review pass asks again.
+  finding. Dispositions are per invocation: `/gstack-ship`'s own review pass asks again.
 
 ```bash
 ~/.claude/skills/gstack/bin/gstack-review-log '{"skill":"review","timestamp":"TIMESTAMP","status":"STATUS","issues_found":N,"critical":N,"informational":N,"quality_score":SCORE,"specialists":SPECIALISTS_JSON,"findings":FINDINGS_JSON,"commit":"COMMIT","completed":COMPLETED,"converged":CONVERGED,"cycles":CYCLES}' --finish REVIEW_START
@@ -977,7 +978,7 @@ If the review exits early (e.g. no diff against the base), do **not** write this
 ## Important Rules
 
 - **Read the FULL diff before commenting.** Do not flag issues already addressed in the diff.
-- **Fix-first, not read-only.** AUTO-FIX items are applied directly, ASK items only after user approval. Never commit, push, or create PRs — that's /ship's job.
+- **Fix-first, not read-only.** AUTO-FIX items are applied directly, ASK items only after user approval. Never commit, push, or create PRs — that's /gstack-ship's job.
 - **Be terse.** One line problem, one line fix. No preamble.
 - **Only flag real problems.** Skip anything that's fine.
 - **Optional extractions stay advisory.** Shared-code opportunities need verified callers and useful reliability or total savings; similarity alone is not a defect. Keep actual defects independently actionable.

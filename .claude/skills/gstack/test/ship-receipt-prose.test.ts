@@ -88,6 +88,27 @@ describe('the opening above the first fold is not prose', () => {
     expect(checkReceiptProse(receipt, '```\n<details>\n```\n' + opening + '<details><summary>x</summary>\n</details>\n').mismatches).toEqual([{ field: 'review_loop.fixed', prose: 58, receipt: 1 }]);
   });
 
+  // Value: protects=a section kept open above the first fold (unfolded_headings, docs/writing-prs.md#sections-kept-open) is prose, not
+  //   opening; fails_when=a short kept report quotes a review count the receipt contradicts and the check reads none; why_new=GST-4201 review
+  test('a ## section above the first fold is checked, not skipped as opening', () => {
+    const body = 'One line about the change.\n\n## Wall of shame review report\n\nReview: 3 passes.\n\n<details><summary>Tests</summary>\n\n- one\n</details>\n';
+    expect(checkReceiptProse(receipt, body).mismatches).toEqual([{ field: 'review_loop.passes', prose: 3, receipt: 2 }]);
+  });
+
+  // Value: protects=a ## line inside an HTML comment (a PR template's hint) is not where the opening ends; fails_when=the check reads a
+  //   commented heading as the first section and the plain opening's own number as a receipt counter; why_new=read-only final review
+  //   of GST-4201 (second-model #3)
+  test('a kept section longer than three lines below a plain opening leaves the opening skipped', () => {
+    const body = 'gstack shows 58 fixed with gstack.\n\n## Wall of shame review report\n\nReviewed commit: abc\n\n| Lens | Verdict |\n|---|---|\n| Security | pass |\n| Tests | pass |\n\n<details><summary>Notes</summary>\n\nReview: 2 passes, 1 fixed.\n</details>\n';
+    expect(checkReceiptProse(receipt, body)).toEqual({ checked: 2, mismatches: [] });
+    expect(checkReceiptProse(receipt, body.replace(/\n/g, '\r\n'))).toEqual({ checked: 2, mismatches: [] });
+  });
+
+  test('a heading inside an HTML comment does not end the opening', () => {
+    const body = '<!--\n## Template hint\n-->\ngstack shows 58 fixed with gstack.\n\n<details><summary>Notes</summary>\n\nReview: 2 passes, 1 fixed.\n</details>\n';
+    expect(checkReceiptProse(receipt, body)).toEqual({ checked: 2, mismatches: [] });
+  });
+
   // Value: protects=only an opening R76 allows (3 lines, 600 characters) is skipped; fails_when=a body that leaves its review section
   //   unfolded above a late fold hides every receipt counter claim from the check; why_new=ship-4672 p1/specialist-batched#1; seam=checkReceiptProse
   test('an opening longer than R76 allows is still checked', () => {
@@ -154,30 +175,6 @@ describe('the rendered Approvals block is not prose', () => {
     expect(checkReceiptProse(lanes, handWritten).mismatches).toEqual([{ field: 'gate.unit.pass', prose: 11, receipt: 1181 }]);
     const noFooter = block.replace(/Source: gstack-approvals record.*\n/, '');
     expect(checkReceiptProse(lanes, noFooter).mismatches).toEqual([{ field: 'gate.unit.pass', prose: 11, receipt: 1181 }]);
-  });
-});
-
-describe('the Review-loop exception line (GST-977, gstack-evals #139)', () => {
-  const excepted = {
-    ...receipt,
-    review_loop: { ...receipt.review_loop, fix_checks: 1 },
-    gate: { status: 'green', run: '139', unit: { pass: 1181, skip: 70 } },
-    review_loop_exception: { accepted_by: 'Garry', date: '2026-11-01', via: 'GEVA-2', reason: 'outside 1 and 2 skip detector', fix_check: { head: 'b'.repeat(40), findings: 0 } },
-  };
-  const line = 'Review-loop exception: accepted by Garry 2026-11-01 via GEVA-2: outside 1 and 2 skip detector (fix-check at bbbbbbbbbbbb, 0 findings)';
-
-  // Value: protects=a body that carries the exception line write requires can also pass --check-prose; fails_when=the
-  //   owner's reason is read as counter claims ("2 skip" against 70); seam=lib/ship-receipt-prose.ts checkReceiptProse
-  test('the exact line the receipt\'s exception requires is not prose; the rest of the body still is', () => {
-    expect(checkReceiptProse(excepted, `${line}\n\nGate: 70 skip.\n`)).toEqual({ checked: 1, mismatches: [] });
-    expect(checkReceiptProse(excepted, `  ${line}\r\nGate: 69 skip.`).mismatches).toEqual([{ field: 'gate.unit.skip', prose: 69, receipt: 70 }]);
-  });
-
-  test('the same words anywhere else, or a line for a different exception, stay prose', () => {
-    const twoSkip = [{ field: 'gate.unit.skip', prose: 2, receipt: 70 }];
-    expect(checkReceiptProse(excepted, `Note: ${line}`).mismatches).toEqual(twoSkip);
-    expect(checkReceiptProse(excepted, line.replace('GEVA-2', 'GEVA-3')).mismatches).toEqual(twoSkip);
-    expect(checkReceiptProse({ ...excepted, review_loop_exception: undefined }, line).mismatches).toEqual(twoSkip);
   });
 });
 

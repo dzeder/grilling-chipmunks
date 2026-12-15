@@ -35,7 +35,7 @@ import { scan, type Finding, type RepoVisibility } from "./redact-engine";
 import { CI_RUN_WORD_BEFORE } from "./redact-patterns";
 import { agentNotesLines, splitAgentNotes } from "./agent-notes";
 import { checkTitle, loadPlainTitlePolicy, PLAIN_TITLE_POLICY_PATH, type PlainTitlePolicy } from "./plain-title";
-import { bodyFindingLine, checkBodyShape, foldSections, unfoldSections } from "./pr-body-shape";
+import { bodyFindingLine, checkBodyShape, foldSections, headingLines, keepFor, unfoldSections } from "./pr-body-shape";
 import { RECEIPT_FENCE, RUNS_FENCE, RUNS_RE, extractReceipt, placeReceipt, renderReceiptBlock, validateReceipt } from "./ship-receipt";
 import type { ShipReceipt } from "./headless-artifacts";
 import { canonicalRemote } from "./remote-identity";
@@ -98,7 +98,9 @@ export const USAGE = `usage: gstack-post <op> [<target>] [options]
   or the body breaks the shape (PLAIN_BODY: lines; rewrite the body file), or
   the plain-title policy is invalid; nothing posted · 64 usage
   Every PR body is folded before it is sent: the lines above the first ## stay
-  visible (at most 3, docs/writing-prs.md), each ## section becomes a fold.
+  visible (at most 3, docs/writing-prs.md), each ## section becomes a fold except
+  one listed in unfolded_headings (or, without a policy, marked
+  <!-- gstack-post: keep-unfolded --> on its first line).
 `;
 
 interface Request {
@@ -220,6 +222,7 @@ function splitSections(body: string): Section[] {
   const lines = body.split(/(?<=\n)/);
   const notes = agentNotesLines(lines);
   let fence: string | null = null;
+  const heads = headingLines(body);
   let badgeAt = -1;
   let inBadge = false;
   let plain = 0;
@@ -241,7 +244,7 @@ function splitSections(body: string): Section[] {
     else if (fence === "receipt") { out.at(-1)!.text += line; if (closes("```")) { fence = null; openText(); } continue; }
     else if (fenceOpen) fence = fenceOpen[1]!;
     else if (fence && closes(fence)) fence = null;
-    else if (fence === null && /^ {0,3}## /.test(bare)) { const title = bare.replace(/^ {0,3}## /, "").trim(); open(`h2:${title.toLowerCase()}`, title); }
+    else if (fence === null && heads[i] && /^ {0,3}## /.test(bare)) { const title = bare.replace(/^ {0,3}## /, "").trim(); open(`h2:${title.toLowerCase()}`, title); }
     if (out.length === 0) openText();
     if (outside && /^ {0,3}<!-- capy-badge:start -->/.test(bare)) { badgeAt = out.at(-1)!.text.length; inBadge = true; }
     else if (inBadge && outside && /<!-- capy-badge:end -->/.test(bare)) inBadge = false;
@@ -569,7 +572,7 @@ const RECEIPT_LINE_IDS = [
   /(?<=(?<![\w-])ci_carried=(?:[\w.\/-]+:\d{11,20}\/\d{1,4},)*[\w.\/-]+:)(\d{11,20})(?=\/\d{1,4}(?![\w\/]))/dg,
   /@([0-9a-f]{12}) \(\d+ checks, current for ([0-9a-f]{12})\)/dg,
 ];
-type Span = { line: number; from: number; to: number };
+type Span = { line: number; from: number; to: number; card?: true };
 const lineIdSpans = (text: string, line: number): Span[] => RECEIPT_LINE_IDS.flatMap(re => [...text.matchAll(re)].flatMap(m => m.indices!.slice(1).flatMap(ix => ix ? [{ line, from: ix[0] + 1, to: ix[1] }] : [])));
 
 /**
@@ -582,6 +585,8 @@ const lineIdSpans = (text: string, line: number): Span[] => RECEIPT_LINE_IDS.fla
  * outside a fenced code block that opens with a receipt-line prefix (RECEIPT_LINE), its RECEIPT_LINE_IDS values. Only
  * those writers' own output qualifies, so a hand-written, schema-invalid, malformed or unclosed block exempts nothing, and the same number in
  * prose, in any other code block (a receipt-prefixed line inside one included), on a line without a receipt prefix or under any other key still reports.
+ * The two session-id spans (the receipt's run and each runs line's run) are marked card: a pii.cc finding is skipped only when its whole digit
+ * run lies inside one of them (gstack#4725); every other span clears pii.phone.e164 only.
  */
 function receiptIdSpans(text: string): Span[] {
   const lines = text.split("\n");
@@ -612,16 +617,16 @@ function receiptIdSpans(text: string): Span[] {
       }
       return { line, v };
     };
-    const span = (path: Array<string | number>, shape = /^\d{11,20}(?:\/\d{1,4})?$/) => {
+    const span = (path: Array<string | number>, shape = /^\d{11,20}(?:\/\d{1,4})?$/, card?: true) => {
       const { line, v } = at(path);
       if (!shape.test(typeof v === "number" ? String(v) : typeof v === "string" ? v : "")) return;
       const t = lines[line]!;
       const key = path.at(-1);
       const from = t.length - t.trimStart().length + (typeof key === "string" ? JSON.stringify(key).length + 2 : 0) + 1;
-      spans.push({ line: line + 1, from, to: from + JSON.stringify(v).length - 1 });
+      spans.push({ line: line + 1, from, to: from + JSON.stringify(v).length - 1, ...(card ? { card } : {}) });
     };
     const ids = (path: Array<string | number>) => { const { line } = at(path); spans.push(...lineIdSpans(lines[line]!, line + 1)); };
-    span(["run"], SESSION_ID);
+    span(["run"], SESSION_ID, true);
     if (typeof receipt.pregate === "string") ids(["pregate"]);
     receipt.requires_remote?.forEach((_, i) => ids(["requires_remote", i]));
     receipt.ci_carried?.forEach((_, i) => span(["ci_carried", i, "run"]));
@@ -637,7 +642,7 @@ function receiptIdSpans(text: string): Span[] {
       if (typeof entry.head !== "string" || !/^[0-9a-f]{40}$/.test(entry.head) || typeof entry.run !== "string" || !SESSION_ID.test(entry.run)) continue;
       const before = Object.keys(entry).slice(0, Object.keys(entry).indexOf("run"));
       const from = JSON.stringify(Object.fromEntries(before.map(k => [k, entry[k]]))).length + (before.length ? 1 : 0) + '"run":'.length;
-      spans.push({ line: i + 1, from, to: from + JSON.stringify(entry.run).length - 1 });
+      spans.push({ line: i + 1, from, to: from + JSON.stringify(entry.run).length - 1, card: true });
     }
   }
   return spans;
@@ -650,9 +655,12 @@ function scanParts(parts: Array<[Part, string]>, vis: RepoVisibility, selfEmail:
   for (const [part, text] of parts) {
     const result = scan(text, { repoVisibility: vis, allowlist, ...(selfEmail ? { selfEmail } : {}) });
     oversize ||= result.oversize;
-    const runIds = result.findings.some(f => f.id === "pii.phone.e164") ? [...receiptIdSpans(text), ...approvalsGrantStopSpans(text)] : [];
+    const runIds: Span[] = result.findings.some(f => f.id === "pii.phone.e164" || f.id === "pii.cc") ? [...receiptIdSpans(text), ...approvalsGrantStopSpans(text)] : [];
+    const lines = text.split("\n");
+    const cardEnd = (f: Finding) => { const re = /\b(?:\d[ -]?){13,19}\b/y; re.lastIndex = f.col - 1; return re.exec(lines[f.line - 1] ?? "") ? re.lastIndex : Infinity; };
     for (const finding of result.findings) {
       if (finding.id === "pii.phone.e164" && runIds.some(s => s.line === finding.line && s.from <= finding.col && finding.col <= s.to)) continue;
+      if (finding.id === "pii.cc" && runIds.some(s => s.card && s.line === finding.line && s.from <= finding.col && cardEnd(finding) <= s.to)) continue;
       found.push({ part, finding });
     }
   }
@@ -770,7 +778,7 @@ function plainTitle(env: PostEnv, title: string, policy: PlainTitlePolicy | null
  */
 function plainBody(env: PostEnv, body: string, policy: PlainTitlePolicy | null | "invalid", createdAt: () => string | undefined, comment = false): boolean {
   if (policy === "invalid") return false;
-  const findings = comment ? (policy ? checkBodyShape(`<details>\n\n${body}\n\n</details>`, policy.terms).filter(f => f.kind === "term") : []) : checkBodyShape(body, policy?.terms ?? []);
+  const findings = comment ? (policy ? checkBodyShape(`<details>\n\n${body}\n\n</details>`, policy.terms).filter(f => f.kind === "term") : []) : checkBodyShape(body, policy?.terms ?? [], keepFor(policy));
   if (!findings.length) return true;
   const when = comment || !policy ? undefined : createdAt();
   const refuse = !!policy && !comment && (when === undefined || Date.parse(when) >= Date.parse(policy.body_since ?? policy.since));
@@ -788,9 +796,9 @@ export function runPost(argv: string[], env: PostEnv, configBin = "gstack-config
   try {
     const req = parseArgs(argv);
     if (req.op === "fold") {
-      const folded = foldSections(readText(env, req.bodyFile!, "body"));
+      const policy = plainPolicy(env), folded = foldSections(readText(env, req.bodyFile!, "body"), policy === "invalid" ? [] : policy?.unfolded_headings);
       env.out(folded.endsWith("\n") ? folded : folded + "\n");
-      return plainBody({ ...env, out: env.err }, folded, plainPolicy(env), () => undefined) ? EXIT.posted : EXIT.plainTitle;
+      return plainBody({ ...env, out: env.err }, folded, policy, () => undefined) ? EXIT.posted : EXIT.plainTitle;
     }
     const remote = resolveRemote(env, req.host);
     if (req.op === "reply" && remote.kind !== "github") throw new UsageError("reply is supported on GitHub only");
@@ -810,7 +818,7 @@ export function runPost(argv: string[], env: PostEnv, configBin = "gstack-config
       const list = (names: string[]) => (names.length ? names.join(", ") : "none");
       env.err(`gstack-post: pr-body merged by section: replaced ${list(m.replaced)}; kept ${list(m.kept)}; added ${list(m.added)}${m.dropped.length ? `; dropped ${m.dropped.join(", ")}` : ""}\n`);
     }
-    if (body !== undefined && (req.op === "pr-body" || req.op === "pr-create")) body = foldSections(body);
+    if (body !== undefined && (req.op === "pr-body" || req.op === "pr-create")) body = foldSections(body, policy === "invalid" ? [] : policy?.unfolded_headings);
     const createdAt = () => { const r = env.run("gh", ["pr", "view", n!, "--json", "createdAt", "--jq", ".createdAt"]); return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : undefined; };
     const bodyOk = body === undefined || req.op === "issue-create" || plainBody(env, body, policy, req.op === "pr-create" ? () => undefined : createdAt, COMMENT_OPS.has(req.op));
     if (!titleOk || !bodyOk) return EXIT.plainTitle;

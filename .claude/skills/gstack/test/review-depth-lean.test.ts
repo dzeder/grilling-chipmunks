@@ -180,11 +180,11 @@ describe('GST-3562 A no-loss replay across panels, prior rounds, round grants, t
       const { kind } = asMainBeforeGst3562(input, planReview(input));
       if (kind) kinds[`${name}:${kind}`] = (kinds[`${name}:${kind}`] ?? 0) + 1;
     }
-    expect(kinds).toEqual({ 'docs:a': 4134, 'docs:b': 6336, 'docs:c': 576, 'docs:d': 1086, 'docs:e': 576, 'tests:a': 4134, 'tests:b': 6336, 'tests:c': 576, 'tests:d': 1086, 'tests:e': 576, 'code:a': 3984, 'code:b': 6336, 'code:c': 576, 'code:d': 1056, 'code:e': 576, 'risk:a': 2664, 'risk:b': 6624, 'risk:c': 336, 'risk:d': 456, 'risk:e': 1152, 'mixed:a': 3984, 'mixed:b': 6336, 'mixed:c': 576, 'mixed:d': 1056, 'mixed:e': 576 });
+    expect(kinds).toEqual({ 'docs:a': 1596, 'docs:b': 5472, 'docs:c': 288, 'docs:d': 564, 'docs:e': 288, 'docs:f': 2784, 'docs:h': 33084, 'tests:a': 1596, 'tests:b': 5472, 'tests:c': 288, 'tests:d': 564, 'tests:e': 288, 'tests:f': 2784, 'tests:h': 33084, 'code:a': 1536, 'code:b': 5472, 'code:c': 288, 'code:d': 552, 'code:e': 288, 'code:f': 3456, 'code:h': 33624, 'risk:a': 1032, 'risk:b': 5616, 'risk:c': 168, 'risk:d': 312, 'risk:e': 576, 'risk:f': 3456, 'risk:h': 33336, 'mixed:a': 1536, 'mixed:b': 5472, 'mixed:c': 288, 'mixed:d': 552, 'mixed:e': 288, 'mixed:f': 3456, 'mixed:h': 33624 });
   }, 60_000);
   test('the three corners keep the one full-effort reader main\'s fix-check was', () => {
     const bot = { id: 'r1', head: HEAD, reviewer: 'capy-ai[bot]' };
-    for (const panel of ['off', 'risk'] as const) for (const extra of [{}, { priorFull: 1, roundGrant: 'g-1' }, { priorFull: 2, roundGrant: 'g-1' }]) for (const platform of ['off', 'on'] as const) {
+    for (const panel of ['off', 'risk'] as const) for (const extra of [{}, { priorFull: 1 }]) for (const platform of ['off', 'on'] as const) {
       const p = planReview(base({ paths: ['docs/a.md'], history: { fullPasses: 1, last: 'full', fixedBlocking: true, ...extra }, shape: lean({ panel, platform, platformReview: platform === 'on' ? bot : null }) }));
       expect([panel, extra, platform, p.next.step, roles(p)]).toEqual([panel, extra, platform, 'full', ['red-team:red-team:full:-']]);
     }
@@ -193,6 +193,27 @@ describe('GST-3562 A no-loss replay across panels, prior rounds, round grants, t
       expect([paths, panel, roles(p).filter(r => r.startsWith('red-team') || r.startsWith('targeted'))]).toEqual([paths, panel, ['red-team:red-team:full:-', 'targeted:targeted:full:-']]);
     }
   });
+});
+
+describe('GST-3562 part 3 no-loss replay: round 2 after a small blocking fix is a full pass, never a scoped one', () => {
+  // Value: protects=rule 15's no-loss rule for review depth: every case where main at 0408128 planned a scoped pass (a blocking fix on a below-full diff with a fix range of at most 150 runtime lines) now plans a full pass that keeps main's full-effort reader, Red Team, native adversarial, outside voice, forced specialists and targeted reader; fails_when=the full round 2 skips a reader main's scoped pass dispatched (the adversarial "run once per invocation", the Red Team on a docs or tests diff) or a scoped step returns;
+  //   why_new=GST-3562 part 3 (Captain GStack Minder, 2026-11-24); seam=planReview, asMainBeforeGst3562; no_claim=what the kept readers find
+  test('every scoped-reachable case is an allowed kind, and each scoped pass it replaces keeps its readers', () => {
+    const kinds: Record<string, number> = {};
+    const fixtures: Record<string, string[]> = { docs: ['docs/a.md'], tests: ['test/a.test.ts'], code: ['src/app.ts'], risk: ['lib/billing.ts'], mixed: ['src/app.ts', 'docs/a.md'] };
+    const counted = scanNumbers({ 'docs/a.md': ['recall 87% (26/30)'] });
+    const depths = [{ diffLines: 20 }, { diffLines: 400 }, { diffLines: 120, floor: 'standard' as const }, { diffLines: 400, floor: 'standard' as const }];
+    for (const [name, paths] of Object.entries(fixtures)) for (const panel of ['all', 'off', 'risk'] as const) for (const depth of depths) for (const rangeRuntimeLines of [0, 1, 24, 150]) for (const adversarialRan of [true, false])
+    for (const reviewed of [undefined, 'same', 'stale'] as const) for (const targeted of [undefined, { classes: ['money'] }]) for (const force of [undefined, ['security']]) {
+      const numbers = reviewed ? counted : none;
+      const input = base({ paths, ...depth, numbers, ...(reviewed ? { reviewedNumbers: reviewed === 'same' ? counted.fingerprint : 'stale' } : {}), history: { fullPasses: 1, last: 'full', fixedBlocking: true, rangeRuntimeLines }, adversarialRan, ...(targeted ? { targeted } : {}), ...(force ? { force } : {}), shape: lean({ panel }) });
+      const plan = planReview(input);
+      expect([name, panel, depth, plan.next.step, plan.dispatches.some(d => d.role === 'fix-check')]).toEqual([name, panel, depth, 'full', false]);
+      const { kind } = asMainBeforeGst3562(input, plan);
+      kinds[`${name}:${kind ?? 'same'}`] = (kinds[`${name}:${kind ?? 'same'}`] ?? 0) + 1;
+    }
+    expect(kinds).toEqual({ 'docs:a': 576, 'docs:g': 576, 'tests:a': 576, 'tests:g': 576, 'code:a': 576, 'code:g': 576, 'risk:a': 384, 'risk:same': 768, 'mixed:a': 576, 'mixed:g': 576 });
+  }, 60_000);
 });
 
 describe('C6 platform depth (FOUN-32, founderstar#496): a planned skip needs the platform review at the exact head', () => {
@@ -288,12 +309,6 @@ describe('R65 lean loop: one fix round, never more than 2 rounds', () => {
     expect(p('old').next.step).toBe('full');
     expect(roles(p('old'))).toContain('outside-voice:outside-voice (numbers changed)');
     expect(roles(p(numbers.fingerprint))).not.toContain('outside-voice:outside-voice (numbers changed)');
-  });
-  test('a fix-check blocker stops for the owner; a recorded grant adds one fix-check, never two', () => {
-    expect(nextStep(h({ last: 'fix-check', fixedBlocking: true, fixChecks: 1 }), 'full').step).toBe('stop');
-    expect(nextStep(h({ last: 'fix-check', fixedBlocking: true, fixChecks: 1, granted: 'apr_1' }), 'full').step).toBe('fix-check');
-    expect(nextStep(h({ last: 'fix-check', fixedBlocking: true, fixChecks: 2, granted: 'apr_1' }), 'full').step).toBe('stop');
-    expect(nextStep(h({ last: 'fix-check', fixedBlocking: true, granted: 'apr_1' }), 'full').step).toBe('stop');
   });
   test('planReview marks the loop lean and round 2 dispatches the one full-effort reader with the merged brief, never a fix-check (GST-3562 A)', () => {
     const p = planReview(base({ paths: ['lib/billing.ts'], history: { fullPasses: 1, last: 'full', fixedBlocking: true }, shape: lean({ panel: 'off' }) }));

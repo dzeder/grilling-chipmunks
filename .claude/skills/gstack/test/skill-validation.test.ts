@@ -9,7 +9,7 @@ import { usePrivateStateRoot } from './helpers/private-state-root';
 import { expectMentions } from './helpers/prompt-structure';
 import { readShippedSkillRouting } from './helpers/shipped-skill-routing';
 import { readSkillStartup } from './helpers/skill-startup';
-import { RETIRED_SKILLS } from '../scripts/discover-skills';
+import { PREFIXED_SKILLS, RETIRED_SKILLS } from '../scripts/discover-skills';
 
 const ROOT = path.resolve(import.meta.dir, '..');
 
@@ -53,28 +53,6 @@ function readSkillUnion(skill: string): string {
 function readShipUnion(): string {
   return readSkillUnion('ship');
 }
-
-describe('CSO host permission boundary', () => {
-  test('grants no raw source, mutation, search, question, or Agent tools', () => {
-    const content = fs.readFileSync(path.join(ROOT, 'cso', 'SKILL.md'), 'utf-8');
-    const fmEnd = content.indexOf('\n---', 4);
-    const frontmatter = Bun.YAML.parse(content.slice(4, fmEnd)) as Record<string, unknown>;
-    const allowed = frontmatter['allowed-tools'];
-    expect(allowed).toEqual([
-      'Bash(~/.claude/skills/gstack/bin/gstack-cso-launcher *)',
-      'Bash(~/.claude/skills/gstack/bin/gstack-cso-launcher.exe *)',
-    ]);
-    for (const broad of ['Bash', 'Read', 'Grep', 'Glob', 'Write', 'Agent', 'WebSearch', 'AskUserQuestion']) expect(allowed).not.toContain(broad);
-  });
-
-  test('retains helper-only source access, sequential challenge, and honest host containment', () => {
-    const content = readSkillUnion('cso');
-    expect(content).toContain('Never use host `Read`/`Glob`/`Grep`');
-    expect(content).toContain('sequential challenge; independent agent unavailable');
-    expectMentions(content, [['do not', 'independent', 'reviewer']], 'content');
-    expectMentions(content, [['does not', 'containment', 'sandbox']], 'content');
-  });
-});
 
 function readCodexSkillUnion(skill: string): string {
   const dir = path.join(CODEX_OUT, '.agents', 'skills', `gstack-${skill}`);
@@ -340,8 +318,6 @@ describe('Update check preamble', () => {
     'benchmark/SKILL.md',
     'land-and-deploy/SKILL.md',
     'setup-deploy/SKILL.md',
-    // CSO intentionally uses a private startup instead of the shared update,
-    // session, learning, checkpoint, and telemetry PREAMBLE.
   ];
 
   for (const skill of skillsWithUpdateCheck) {
@@ -691,8 +667,6 @@ describe('v0.4.1 preamble features', () => {
     'canary/SKILL.md',
     'land-and-deploy/SKILL.md',
     'setup-deploy/SKILL.md',
-    // CSO's private startup intentionally omits the generic AUQ/session/
-    // escalation PREAMBLE; its helper owns readiness and terminal state.
   ];
 
   const skillsWithPreamble = [...tier1Skills, ...tier2PlusSkills];
@@ -972,8 +946,6 @@ describe('Completeness Principle in generated SKILL.md files', () => {
     'design-review/SKILL.md',
     'design-consultation/SKILL.md',
     'document-release/SKILL.md',
-    // CSO reports complete/partial/not-assessed from its own evidence contract
-    // and must not inherit the shared numerical completeness rubric.
   ];
 
   for (const skill of skillsWithPreamble) {
@@ -985,7 +957,7 @@ describe('Completeness Principle in generated SKILL.md files', () => {
   }
 
   test('Completeness Principle keeps compact scoring guidance in tier 2+ skills', () => {
-    // CSO is intentionally exempt; use a regular tier 2+ PREAMBLE consumer.
+    // Use a regular tier 2+ PREAMBLE consumer.
     const content = readSkillStartup(path.join(ROOT, 'review', 'SKILL.md'));
     expect(content).toContain('Completeness: X/10');
     expect(content).toContain('10 = all edge cases');
@@ -1595,7 +1567,7 @@ describe('Codex skill', () => {
     expectMentions(content, [['only', 'disabled', 'passes']], 'content');
     // Review log
     expect(content).toContain('adversarial-review');
-    expect(content).toContain('run-with-timeout --effort high ');
+    expect(content).toContain('gstack-outside-voice" run --runner codex-cli --pass adversarial --gate review --effort high ');
     expect(content).toContain('ADVERSARIAL REVIEW SYNTHESIS');
     // Large diff structured review still gated
     expectMentions(content, [['only', 'structured', 'review']], 'content');
@@ -1703,8 +1675,11 @@ describe('Codex skill', () => {
       const content = rel === 'ship/SKILL.md' ? readShipUnion()
         : rel === 'review/SKILL.md' ? readSkillUnion('review')
         : readSkillUnion('codex');
-      expect(content).toMatch(/codex\s+exec\s+-\s/);
-      expect(content).toContain('git merge-base <base> HEAD');
+      if (rel === 'review/SKILL.md') expect(content).toMatch(/gstack-outside-voice" run --runner codex-cli --pass structured .*--append-diff <base> /);
+      else {
+        expect(content).toMatch(/codex\s+exec\s+-\s/);
+        expect(content).toContain('git merge-base <base> HEAD');
+      }
       const offending: string[] = [];
       for (const line of content.split('\n')) {
         if (line.includes('`codex review`')) continue;
@@ -1891,7 +1866,8 @@ describe('Doc inventory cross-check', () => {
     const missing: string[] = [];
     for (const skill of discoverSkillDirs()) {
       // Match `/skill-name` as a token boundary.
-      if (!new RegExp(`/${skill}\\b`).test(agents)) missing.push(skill);
+      const invoked = PREFIXED_SKILLS.includes(skill) ? `gstack-${skill}` : skill;
+      if (!new RegExp(`/${invoked}\\b`).test(agents)) missing.push(skill);
     }
     expect(missing).toEqual([]);
   });
