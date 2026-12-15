@@ -5,7 +5,7 @@
  */
 import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { collectFreeTestFiles, createFreeCiPlan, createWindowsCiPlan, curateWindowsSafe, parseCliOptions, validateFreeCiPlan } from '../scripts/test-free-shards';
@@ -137,6 +137,13 @@ test('a record_durations dispatch times each Windows-safe file alone and uploads
   const record = job.steps.find((step: any) => step.name === 'Time every Windows-safe file alone');
   expect(record.run).toBe('set -o pipefail\nbun run test:windows --record-durations --wall-timeout 1200 2>&1 | tee "$RUNNER_TEMP/record.log"\n');
   expect(record.env.GSTACK_FREE_TEST_DURATIONS).toBeUndefined();
+  const workers = Number(record.env.GSTACK_FREE_JOBS);
+  expect(Number.isInteger(workers) && workers >= 1).toBe(true);
+  const seed = JSON.parse(readFileSync(path.join(root, 'scripts/free-test-durations-windows.json'), 'utf8')).durations as Record<string, number>;
+  const seedMinutes = Object.values(seed).reduce((sum, ms) => sum + ms, 0) / 60_000 / workers;
+  expect(seedMinutes).toBeGreaterThan(0);
+  expect(job['timeout-minutes']).toBeGreaterThanOrEqual(Math.ceil(seedMinutes * 1.4) + 5);
+  expect(job['timeout-minutes']).toBeLessThanOrEqual(360);
   const rename = job.steps.find((step: any) => step.name === 'Name the recording as the Windows seed');
   expect(rename.if).toBe("always() && steps.record.outcome != 'skipped'");
   expect(rename.run).toContain('grep -q \'wrote [0-9]* durations to\' "$RUNNER_TEMP/record.log" || {');
@@ -190,6 +197,37 @@ test('no Windows job restores or saves the bun install cache', () => {
       const caches = (job.steps ?? []).filter((step: any) => step.uses?.startsWith('actions/cache'));
       expect({ file, job: name, caches }).toEqual({ file, job: name, caches: [] });
     }
+  }
+});
+
+test('every Windows bun install step caps the HTTP idle timeout so a stalled TLS handshake retries in seconds', () => {
+  // GSTA-1019 (oven-sh/bun#49261 / #30376): Bun defaults to a 300 s (360 s timer-wheel) idle timeout on stalled TLS
+  // handshakes, which stalled windows-free-shard for 835-872 s and cancelled the 15-minute job (47076544989 shard 6).
+  const wfDir = path.join(root, '.github/workflows');
+  let checked = 0;
+  for (const file of readdirSync(wfDir).filter(f => f.endsWith('.yml') || f.endsWith('.yaml')).sort()) {
+    const wf = load(file);
+    for (const [name, job] of Object.entries<any>(wf.jobs ?? {})) {
+      const runsOn = JSON.stringify(job['runs-on'] ?? '');
+      const matrix = JSON.stringify(job.strategy?.matrix ?? '');
+      if (!/windows/i.test(runsOn) && !/windows/i.test(matrix)) continue;
+      for (const step of job.steps ?? []) {
+        if (typeof step.run !== 'string' || !/\bbun install\b/.test(step.run)) continue;
+        checked++;
+        const raw = step.env?.BUN_CONFIG_HTTP_IDLE_TIMEOUT ?? job.env?.BUN_CONFIG_HTTP_IDLE_TIMEOUT ?? wf.env?.BUN_CONFIG_HTTP_IDLE_TIMEOUT;
+        const timeout = Number(raw);
+        expect(timeout, `${file} ${name} ${step.name}`).toBeGreaterThanOrEqual(10);
+        expect(timeout, `${file} ${name} ${step.name}`).toBeLessThanOrEqual(60);
+      }
+    }
+  }
+  expect(checked).toBeGreaterThanOrEqual(8);
+  // Setup-running Windows workflows set the cap at workflow/job scope so ./setup and setup.ps1 clone installs inherit it.
+  for (const file of ['windows-setup-e2e.yml', 'windows-smoke.yml']) {
+    const wf = load(file);
+    const timeout = Number(wf.env?.BUN_CONFIG_HTTP_IDLE_TIMEOUT);
+    expect(timeout, `${file} workflow env`).toBeGreaterThanOrEqual(10);
+    expect(timeout, `${file} workflow env`).toBeLessThanOrEqual(60);
   }
 });
 

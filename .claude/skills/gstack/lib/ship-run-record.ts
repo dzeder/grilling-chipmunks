@@ -2,7 +2,8 @@
  * ship-run-record — the /ship run record (GST-3260, docs/ship-policy.md#what-ends-a-run). One JSON file in the checkout's git dir
  * (git rev-parse --git-path gstack-ship-run, one per worktree) replaces the bare run marker. Preflight opens it, every /ship command
  * that names its run beats it, gstack-ship-receipt stop marks it stopped and claim records the grant it spends, finish removes it,
- * gstack-skill-end marks it finished, and gstack-ship-run abandon ends a run that stopped working. Liveness never rests on a timer:
+ * gstack-skill-end marks it finished, the run's own budget close marks an open run finished (close, GST-4109: lib/ship-run-live.ts
+ * endClosedRun), and gstack-ship-run abandon ends a run that stopped working. Liveness never rests on a timer:
  * a run stays open until one of those commands ends it. A bare-text marker from an older gstack reads as `legacy` and a file that is
  * neither as `unreadable`; every guard treats both as open (fails closed). Each change runs under the gate lock as a compare-and-swap on
  * run and state (RUN_TRANSITIONS). The record guards against mistakes; it is not proof of who the owner is.
@@ -15,9 +16,19 @@ import type { RecordError } from './approval-record';
 import { spawnSync } from './spawn-sync';
 
 export type RunState = 'open' | 'stopped' | 'finished' | 'abandoned';
+export interface RunStopBlocked {
+  kind: 'pre_dispatch_incompatible' | 'returned_refusal';
+  reader?: string;
+  role?: string;
+  pass?: string;
+  brief_sha?: string;
+  reason: string;
+  review_complete: false;
+  next_action: string;
+}
 export interface RunRecord {
   v: 1; run: string; state: RunState; pr?: number; head: string; started_at: string; beat_at: string;
-  stop?: { head: string; tree: string };
+  stop?: { head: string; tree: string; blocked?: RunStopBlocked; blocked_all?: RunStopBlocked[] };
   claim?: { grant: string; stop_run?: string; stop_head: string; findings: string[]; pr?: number };
   ended_by?: string; reason?: string;
   /** The harness process preflight ran under (GST-3546): once it is provably gone, abandon takes the run at any age and it stops holding gstack upgrades. */
@@ -28,7 +39,7 @@ export type RunRead =
   | { kind: 'record'; file: string; record: RunRecord }
   | { kind: 'legacy'; file: string; run: string }
   | { kind: 'unreadable'; file: string; why: string; sha256?: string };
-export type RunCommand = 'preflight' | 'beat' | 'stop' | 'claim' | 'skill-end' | 'finish' | 'abandon';
+export type RunCommand = 'preflight' | 'beat' | 'stop' | 'claim' | 'skill-end' | 'close' | 'finish' | 'abandon';
 type From = RunState | 'none' | 'legacy' | 'unreadable';
 
 export const RUN_ID = /^[A-Za-z0-9][\w.:-]{0,127}$/;
@@ -94,6 +105,7 @@ export const RUN_TRANSITIONS: Readonly<Record<RunCommand, { from: readonly From[
   stop: { from: ['open', 'stopped', 'legacy'], to: 'stopped' },
   claim: { from: ['open', 'stopped', 'legacy'], to: 'open' },
   'skill-end': { from: ['open', 'stopped', 'legacy'], to: 'finished' },
+  close: { from: ['open'], to: 'finished' },
   finish: { from: ['open', 'stopped', 'legacy'], to: 'removed' },
   abandon: { from: ['open', 'stopped', 'legacy', 'unreadable'], to: 'abandoned' },
 };
@@ -116,6 +128,12 @@ function invalid(o: any): string | null {
   if (!SHA.test(String(o.head)) || !Number.isFinite(Date.parse(o.started_at)) || !Number.isFinite(Date.parse(o.beat_at))) return 'head, started_at or beat_at is missing or malformed';
   if (o.pr !== undefined && !(Number.isInteger(o.pr) && o.pr > 0)) return 'pr is not a PR number';
   if (o.stop !== undefined && !(SHA.test(String(o.stop?.head)) && SHA.test(String(o.stop?.tree)))) return 'stop is not {head, tree}';
+  if (o.stop?.blocked !== undefined) {
+    const b = o.stop.blocked;
+    if (!b || typeof b !== 'object' || Array.isArray(b) || !['pre_dispatch_incompatible', 'returned_refusal'].includes(b.kind)
+      || typeof b.reason !== 'string' || !b.reason.trim() || b.review_complete !== false
+      || typeof b.next_action !== 'string' || !b.next_action.trim()) return 'stop.blocked is malformed';
+  }
   if (o.claim !== undefined && !(typeof o.claim?.grant === 'string' && SHA.test(String(o.claim.stop_head)) && Array.isArray(o.claim.findings))) return 'claim is not {grant, stop_head, findings}';
   return null;
 }

@@ -1,7 +1,8 @@
 /**
  * R95 (2026-11-13): OpenAI refuses some review briefs under its cyber-security policy (`cyber_policy`). That refusal
- * is its own outcome, cyber_policy_refused, never a generic failure, so Capy's /ship can retry it on GPT-6 Astra with
- * the read-only correctness brief (lib/review-brief.ts) and then Gemini 4 Carbon (lib/capy-review-pass.js).
+ * is its own outcome, cyber_policy_refused, never a generic failure, so Capy's /ship can retry it on Claude Opus 5.5
+ * with the read-only correctness brief (lib/review-brief.ts) and then Gemini 4 Carbon (lib/capy-review-pass.js),
+ * never silently falling back to GPT Astra.
  */
 import { afterAll, describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
@@ -29,6 +30,8 @@ describe('a cyber_policy refusal is its own outcome (R95)', () => {
     expect(GATE_OUTCOMES.cyber_policy_refused.state).toBe('unavailable');
     const line = gateOutcomeLine('Outside voice', 'cyber_policy_refused', c.detail);
     expect(line).toContain('missing coverage, not a pass');
+    expect(line).toContain('Claude Opus 5.5');
+    expect(line).not.toMatch(/rerun it on GPT-6(?:\.3)? Astra/i);
     expect(line).toContain('docs/troubleshooting.md#outside-review-cyber-policy');
   });
 
@@ -86,12 +89,12 @@ describe('the read-only retry brief (R95)', () => {
   test('only the retry render is reworded, and it keeps the reply markers', () => {
     const plain = renderBrief('outside-voice', slots, t);
     const retry = renderBrief('outside-voice', { ...slots, read_only: '1' }, t);
-    expect(plain).toContain('Think like an attacker and a chaos engineer.');
+    expect(plain).toContain('Review as a defensive-security and chaos engineer.');
     expect(plain).not.toContain(READ_ONLY_RETRY);
     expect(retry).toContain(READ_ONLY_RETRY);
-    for (const gone of ['Think like an attacker', 'Be adversarial.', 'most exploitable']) expect(retry).not.toContain(gone);
+    for (const gone of ['Think like an attacker', 'Be adversarial.', 'most exploitable', 'Review as a defensive-security and chaos engineer.', 'Be rigorous and skeptical.']) expect(retry).not.toContain(gone);
     for (const kept of ['Severity: Critical|High|Medium|Low', 'Recommendation: <action> because', 'VERDICT: CLEAN', 'git diff "$DIFF_BASE"']) expect(retry).toContain(kept);
     expect(READ_ONLY_RETRY).toContain('For each defect give file:line, the condition under which the code returns the wrong answer, and the smallest fix');
-    expect(() => renderBrief('outside-voice', { ...slots, read_only: '1' }, { ...t, outside: t.outside.replace('Be adversarial. ', '') })).toThrow(/placeholder Be adversarial/);
+    expect(() => renderBrief('outside-voice', { ...slots, read_only: '1' }, { ...t, outside: t.outside.replace('Be rigorous and skeptical. ', '') })).toThrow(/placeholder Be rigorous and skeptical/);
   });
 });

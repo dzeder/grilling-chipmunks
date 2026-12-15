@@ -18,12 +18,9 @@ ls
 Then read the files the plan touches. Work through Scope Challenge, then Sections 1-4 in order; for each finding give severity, a recommendation and the alternative. Ask about decisions that change scope in one message and stop until the user answers. Finish with the revised plan: what to build, in order, the files it touches, the tests that prove it, and what is NOT in scope.
 
 ## My engineering preferences (use these to guide your recommendations):
-* **Shared code:** require common behavior and improved reliability or net savings; similar-looking code alone is insufficient.
+* **Shared code:** require common behavior and reliability/net savings; similar-looking code alone is insufficient.
 * **Tests:** every behavior tested; no test without a regression it would catch.
-* **Enough engineering:** avoid fragility and premature abstraction/complexity.
-* **Edge cases:** thorough handling over speed.
-* **Explicit over clever.**
-* **Right-sized diff:** smallest clear change; rewrite a broken foundation when necessary.
+* **Right-sized diff:** avoid premature abstraction and fragility; thorough edge cases; Explicit over clever; smallest clear change, or rewrite a broken foundation when necessary.
 * **Data model:** storage follows the data's queries, integrity rules and update boundaries, not file count: fields queried, constrained or updated on their own get explicit columns or tables; JSON suits a document read and written whole.
 
 ## A. Assess the target
@@ -50,7 +47,7 @@ abbreviate or skip a section, including strategy/spec/infra plans.
 Evaluate:
 * System/component boundaries, dependencies and coupling.
 * Data flow, bottlenecks, scaling and single points of failure.
-* Security: auth, data access and API boundaries.
+* Security: auth, data access, API boundaries, and concrete harms (public exposure, unauthorized external sends, secret leaks, destructive actions, account risk); never invent holds on vague caution or treat sending the user's own/internal records to configured AI model endpoints for analysis as public exposure (still flag product code exposing private data publicly, leaking secrets, or sending end-user data to unauthorized third parties).
 * Key flows needing ASCII diagrams in plans/code.
 * One realistic production failure per new path/integration; does the plan handle it?
 * **Distribution architecture:** New artifacts' build, publish and update paths; included or deferred CI/CD.
@@ -116,6 +113,17 @@ errors, side effects, boundaries) and each migrated caller's integration/differe
 Rejected extractions still need coverage for real duplicated-code defects.
 
 For every new codepath, branch and error path in the plan, name the test that proves it (unit, integration or end-to-end) and the regression it would catch. Missing tests become plan items.
+
+**Stateful systems (advisory — no new gate):** When the plan changes stateful
+code (locks, leases, queues, retries, caches, workflows, or persisted state),
+require the plan to define externally observable invariants and a small
+independent code-level reference model before patching, plan deterministic
+virtual-time interleavings covering (a) conflict + expiry, (b) cancellation +
+retries, (c) starvation under continuous traffic, and (d) restart recovery as
+applicable, minimize failing traces into permanent regression tests that fail on
+broken behavior and pass on the fix, and switch from spot fixes to comparing
+against the reference model on the first repeat failure class (the same
+invariant failing again after a fix).
 
 ### 4. Performance review
 Evaluate:
