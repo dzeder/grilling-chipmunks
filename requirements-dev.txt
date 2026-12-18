@@ -91,7 +91,7 @@ requests>=2.34.2
 
 # Utilities
 httpx>=0.29.0
-pyyaml>=6.0.4
+pyyaml>=6.0.5
 python-dotenv>=1.2.4
 tenacity>=9.2.1
 
