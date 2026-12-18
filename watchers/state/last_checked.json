@@ -1,176 +1,176 @@
 {
   "anthropics/anthropic-cookbook": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
     "last_release_tag": null,
-    "last_commit_sha": "6b671ef60ada2a8d3b0c07cadb424172da5135f5"
+    "last_commit_sha": "5484c267fba9131143ec5490643ad424faba18b4"
   },
   "pydantic/pydantic-ai": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
-    "last_release_tag": "v1.107.8",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
+    "last_release_tag": "v1.107.12",
     "last_commit_sha": null
   },
   "langchain-ai/langgraph": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
-    "last_release_tag": "sdk==0.4.9",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
+    "last_release_tag": "checkpointsqlite==3.2.0",
     "last_commit_sha": null
   },
   "microsoft/autogen": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
     "last_release_tag": null,
     "last_commit_sha": null
   },
   "BerriAI/litellm": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
-    "last_release_tag": "v1.106.4",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
+    "last_release_tag": "v1.108.30",
     "last_commit_sha": null
   },
   "addyosmani/agent-skills": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
     "last_release_tag": null,
-    "last_commit_sha": "2b1401229b894399e4d3fca81d21a51c12ab139e"
+    "last_commit_sha": null
   },
   "shanraisshan/claude-code-best-practice": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
     "last_release_tag": null,
     "last_commit_sha": null
   },
   "dxatscale/sfpowerscripts": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
     "last_release_tag": null,
     "last_commit_sha": null
   },
   "forcedotcom/salesforcedx-vscode": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
-    "last_release_tag": "v68.5.6",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
+    "last_release_tag": "v68.19.8-nightly.develop.20261209",
     "last_commit_sha": null
   },
   "forcedotcom/source-deploy-retrieve": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
-    "last_release_tag": "13.7.1-compute.1",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
+    "last_release_tag": "13.16.2",
     "last_commit_sha": null
   },
   "trailheadapps/lwc-recipes": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
     "last_release_tag": null,
     "last_commit_sha": null
   },
   "Jaganpro/sf-skills": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
     "last_release_tag": null,
     "last_commit_sha": null
   },
   "n8n-io/n8n": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
-    "last_release_tag": "n8n@1.123.90",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
+    "last_release_tag": "n8n@2.50.10",
     "last_commit_sha": null
   },
   "temporalio/temporal": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
-    "last_release_tag": "v1.31.3",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
+    "last_release_tag": "v1.31.6",
     "last_commit_sha": null
   },
   "zapier/zapier-platform": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
     "last_release_tag": null,
     "last_commit_sha": null
   },
   "prefecthq/prefect": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
-    "last_release_tag": "2.20.27",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
+    "last_release_tag": "3.9.7.dev6",
     "last_commit_sha": null
   },
   "aws/aws-cdk": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
-    "last_release_tag": "v2.270.0",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
+    "last_release_tag": "v2.279.0",
     "last_commit_sha": null
   },
   "aws-powertools/powertools-lambda-python": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
-    "last_release_tag": "v3.35.0",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
+    "last_release_tag": "v3.42.0",
     "last_commit_sha": null
   },
   "localstack/localstack": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
     "last_release_tag": null,
     "last_commit_sha": null
   },
   "bridgecrewio/checkov": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
-    "last_release_tag": "3.3.21",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
+    "last_release_tag": "3.4.15",
     "last_commit_sha": null
   },
   "aws-samples/aws-cdk-examples": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
     "last_release_tag": null,
-    "last_commit_sha": "391fb583292e755461546da261770a0b582784cb"
+    "last_commit_sha": null
   },
   "shelfio/datadog-mcp": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
     "last_release_tag": null,
     "last_commit_sha": null
   },
   "DataDog/datadog-agent": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
-    "last_release_tag": "7.83.3",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
+    "last_release_tag": "7.86.1",
     "last_commit_sha": null
   },
   "DataDog/integrations-core": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
-    "last_release_tag": "ddev-v19.0.0",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
+    "last_release_tag": "apw-assets-d127a7e43c5b36e094f251361e4b2d01065d60e4",
     "last_commit_sha": null
   },
   "DataDog/datadog-lambda-python": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
-    "last_release_tag": "v8.128.0",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
+    "last_release_tag": "v8.131.0",
     "last_commit_sha": null
   },
   "squidfunk/mkdocs-material": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
-    "last_release_tag": "9.8.0",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
+    "last_release_tag": null,
     "last_commit_sha": null
   },
   "facebook/docusaurus": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
     "last_release_tag": null,
     "last_commit_sha": null
   },
   "python-openxml/python-docx": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
     "last_release_tag": null,
     "last_commit_sha": null
   },
   "semantic-release/semantic-release": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
-    "last_release_tag": "v26.0.0-beta.2",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
+    "last_release_tag": null,
     "last_commit_sha": null
   },
   "astral-sh/uv": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
-    "last_release_tag": "0.12.22",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
+    "last_release_tag": "0.13.14",
     "last_commit_sha": null
   },
   "nektos/act": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
-    "last_release_tag": "v0.2.90",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
+    "last_release_tag": null,
     "last_commit_sha": null
   },
   "garrytan/gstack": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
-    "last_release_tag": "v1.91.242.0",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
+    "last_release_tag": "v1.109.1.0",
     "last_commit_sha": null
   },
   "trufflesecurity/trufflehog": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
-    "last_release_tag": "v3.97.9",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
+    "last_release_tag": null,
     "last_commit_sha": null
   },
   "gitleaks/gitleaks": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
     "last_release_tag": null,
     "last_commit_sha": null
   },
   "openai/evals": {
-    "last_checked_at": "2026-11-02T18:04:14.440859+00:00",
+    "last_checked_at": "2026-12-15T04:47:11.713978+00:00",
     "last_release_tag": null,
     "last_commit_sha": null
   }
