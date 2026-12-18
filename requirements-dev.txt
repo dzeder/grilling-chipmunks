@@ -59,7 +59,7 @@ pytest==9.2.0
     #   sf-skills (pyproject.toml)
 pytest-cov==7.1.0
     # via sf-skills (pyproject.toml)
-pytest-xdist==3.8.0
+pytest-xdist==3.9.0
     # via sf-skills (pyproject.toml)
 pytokens==0.4.1
     # via black
