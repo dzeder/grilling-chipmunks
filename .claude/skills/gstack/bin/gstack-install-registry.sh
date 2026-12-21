@@ -27,8 +27,19 @@
 # (bin/gstack-lock.sh).
 
 # Same-path and containment checks (bin/gstack-path-spelling.sh).
-. "$(dirname "${BASH_SOURCE[0]}")/gstack-path-spelling.sh" 2>/dev/null || true
-. "$(dirname "${BASH_SOURCE[0]}")/gstack-lock.sh" 2>/dev/null || gstack_lock_take() { echo "gstack: $(dirname "${BASH_SOURCE[0]}")/gstack-lock.sh is missing; reinstall with ./setup" >&2; return 2; }
+# Guard optional sources before calling `.`: in macOS bash 3.2 (and POSIX mode),
+# `.` is a special builtin whose missing-file error aborts a non-interactive
+# shell under `set -e` before `||` can run.
+_gstack_reg_dir="$(dirname "${BASH_SOURCE[0]}")"
+if [ -f "$_gstack_reg_dir/gstack-path-spelling.sh" ] && [ -r "$_gstack_reg_dir/gstack-path-spelling.sh" ]; then
+  . "$_gstack_reg_dir/gstack-path-spelling.sh" 2>/dev/null || true
+fi
+if [ -f "$_gstack_reg_dir/gstack-lock.sh" ] && [ -r "$_gstack_reg_dir/gstack-lock.sh" ]; then
+  . "$_gstack_reg_dir/gstack-lock.sh"
+else
+  gstack_lock_take() { echo "gstack: $(dirname "${BASH_SOURCE[0]}")/gstack-lock.sh is missing; reinstall with ./setup" >&2; return 2; }
+fi
+unset _gstack_reg_dir
 
 # gstack_install_move_hint SRC HOST — when HOST's runtime root ROOT is SRC (the
 # checkout) or contains it, `./setup --host HOST` would replace the checkout
@@ -171,8 +182,8 @@ EOF
 # docs/ADDING_A_HOST.md): keyed by the root's realpath, so two installs never
 # share or overwrite a render.
 gstack_install_render_dir() {
-  local real
-  real="$(cd "$2" 2>/dev/null && pwd -P)" || real="$2"
+  local real parent
+  parent="$(cd "$(dirname "$2")" 2>/dev/null && pwd -P)" && real="${parent%/}/$(basename "$2")" || real="$2"
   printf '%s/render/installs/%s-%s\n' "${GSTACK_STATE_ROOT:?gstack-install-registry: GSTACK_STATE_ROOT is not set}" "$1" "$(printf '%s' "$real" | cksum | awk '{print $1}')"
 }
 
@@ -186,8 +197,8 @@ gstack_install_render_for() {
 # test/host-config.test.ts keeps this table equal to hosts/index.ts.
 gstack_host_tier() {
   case "$1" in
-    claude) echo full ;;
-    codex|kiro|factory|opencode|cursor|copilot|agy|gemini|openclaw|hermes) echo experimental ;;
+    claude|codex) echo full ;;
+    kiro|factory|opencode|cursor|copilot|agy|gemini|openclaw|hermes) echo experimental ;;
     slate|gbrain) echo instruction-only ;;
     *) echo unknown ;;
   esac
@@ -244,6 +255,8 @@ _gstack_vendored_source() {
 # gstack_install_known_roots — "host<TAB>scope<TAB>destination<TAB>install_root"
 # for every location setup can install into, global and (inside a git repo)
 # project-local. Used to discover installs made before the registry existed.
+# Inside a gstack checkout, its own .agents/skills/gstack is its Codex render,
+# not a project install, so that root is left out (#4835).
 gstack_install_known_roots() {
   local claude_dir codex_dir proj
   claude_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills"
@@ -263,7 +276,9 @@ gstack_install_known_roots() {
   proj="$(git rev-parse --show-toplevel 2>/dev/null || true)"
   if [ -n "$proj" ] && [ "$proj" != "$HOME" ]; then
     printf 'claude\tproject\t%s\t%s\n' "$proj/.claude/skills" "$proj/.claude/skills/gstack"
-    printf 'codex\tproject\t%s\t%s\n' "$proj/.agents/skills" "$proj/.agents/skills/gstack"
+    if [ "$(_gstack_install_source "$proj/.agents/skills/gstack")" != "$(cd "$proj" 2>/dev/null && pwd -P)" ]; then
+      printf 'codex\tproject\t%s\t%s\n' "$proj/.agents/skills" "$proj/.agents/skills/gstack"
+    fi
   fi
 }
 
@@ -299,9 +314,6 @@ ROWS
     seen="$seen$root|"
     src="$(_gstack_install_source "$root")"
     [ -n "$src" ] || continue
-    case "$root" in */.agents/skills/gstack)
-      [ "$(cd "${root%/.agents/skills/gstack}" 2>/dev/null && pwd -P)" = "$src" ] && continue ;;
-    esac
     cur="$(cat "$src/VERSION" 2>/dev/null || echo '-')"
     note="installed before the registry; register it: cd $src && ./setup --host $host"
     if [ "$scope" = global ] && [ "$host" != claude ] && _gstack_vendored_source "$src"; then
@@ -350,14 +362,22 @@ gstack_disabled_normalize() {
 # disabled_skills says; an existing gstack-owned entry is removed like a
 # disabled one. investigate's source is gone (GST-1717), and its old entries
 # are still removed. verify is now build-check (#4593): its old gstack-owned
-# entry would hide Claude Code's built-in /verify. Same list as RETIRED_SKILLS in scripts/discover-skills.ts
-# (test/retired-skills.test.ts).
-GSTACK_RETIRED_SKILLS="investigate verify"
+# entry would hide Claude Code's built-in /verify. cso's source is gone
+# (GST-3920), and its old entries are still removed. Same list as
+# RETIRED_SKILLS in scripts/discover-skills.ts (test/retired-skills.test.ts).
+GSTACK_RETIRED_SKILLS="investigate verify cso"
 
 # GSTACK_RENAMED_SKILLS — old:new skill names. A user's disabled_skills entry
 # under an old name still turns off the skill's new name (#4593). Same map as
 # RENAMED_SKILLS in scripts/discover-skills.ts.
 GSTACK_RENAMED_SKILLS="verify:build-check"
+
+# GSTACK_PREFIXED_SKILLS — skills that install as gstack-<folder> in both
+# prefix modes, because a host keeps the plain name for a built-in: Claude
+# Code's own /ship hides a user skill named ship (#4775). The folder, the
+# internal id and disabled_skills keep the plain name. Same list as
+# PREFIXED_SKILLS in scripts/discover-skills.ts.
+GSTACK_PREFIXED_SKILLS="ship"
 
 # gstack_disabled_config VALUE — gstack_disabled_normalize for the user's own
 # disabled_skills value, with each renamed skill mapped to its new name. Only

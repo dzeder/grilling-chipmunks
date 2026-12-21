@@ -30,6 +30,9 @@ describe('gstack-doctor --check', () => {
       ['codex', 'global', '-', dest, path.join(dest, 'gstack'), f.root, VERSION, 'true', 'committed', '2026-10-07T00:00:00Z'].join('\t') + '\n');
     fs.mkdirSync(path.join(dest, 'gstack'), { recursive: true });
     write(path.join(dest, 'gstack-review/SKILL.md'), `---\nname: gstack-review\n---\n# Review\n${patch ? '\n## Model-Specific Behavioral Patch (gpt-6-astra)\n' : ''}`);
+    for (const skill of ['gstack-office-hours', 'gstack-autoplan', 'gstack-qa', 'gstack-browse', 'gstack-health', 'gstack-ship']) {
+      write(path.join(dest, skill, 'SKILL.md'), `---\nname: ${skill}\n---\n# ${skill}\n`);
+    }
     return dest;
   };
   const installPlaywrightStub = (f: Fixture, launches: boolean) => write(path.join(f.root, 'node_modules/playwright/index.js'),
@@ -52,7 +55,6 @@ describe('gstack-doctor --check', () => {
     expect(r.rows.patch.status).toBe('PASS');
     expect(r.rows['codex-cli'].status).toBe('PASS');
     expect(r.rows.browser).toEqual({ status: 'SKIP', rest: '(lazy; gstack-browser-ensure installs on first use)' });
-    expect(r.rows.cso.status).toBe('SKIP');
     expect(r.trailer).toBe(`gstack: ok ${VERSION} for=installed-hosts:claude,codex`);
     expect(r.trailers).toBe(1);
     expect(r.rows.runtime.rest).toContain('floor 1.3.3, supported minimum 1.4.2');
@@ -103,6 +105,23 @@ describe('gstack-doctor --check', () => {
     write(path.join(dest, 'gstack-review/sections/preamble.md'), '# gstack shared preamble 0123456789ab\n\n## Model-Specific Behavioral Patch (gpt-6-astra)\n');
     const r = row(f, ['--for', 'autoplan']);
     expect(r.rows.patch, r.out).toEqual({ status: 'PASS', rest: 'gpt-6-astra (gstack-review/sections/preamble.md)' });
+  });
+
+  test('--for review: unpinned lean Codex default PASSes patch, while an explicit model pin without patch FAILs', () => {
+    const f = makeFixture();
+    const dest = installCodex(f, false);
+    write(path.join(dest, 'gstack-review/sections/preamble.md'), '# gstack shared preamble 0123456789ab\n\nFull: $GSTACK_ROOT/references/preamble-full.md\n');
+    const unpinned = row(f, ['--for', 'review'], { GSTACK_CODEX_MODEL: '', CODEX_HOME: path.join(f.home, '.codex-empty') });
+    expect(unpinned.status, unpinned.out).toBe(0);
+    expect(unpinned.rows.patch).toEqual({ status: 'PASS', rest: 'lean default (gstack-review/sections/preamble.md)' });
+    const envPinned = row(f, ['--for', 'review'], { GSTACK_CODEX_MODEL: 'gpt-6.2-astra' });
+    expect(envPinned.status).toBe(1);
+    expect(envPinned.rows.patch.status).toBe('FAIL');
+    const cfgHome = path.join(f.home, '.codex-pinned');
+    write(path.join(cfgHome, 'config.toml'), 'model = "gpt-6.2-sol"\n');
+    const tomlPinned = row(f, ['--for', 'review'], { GSTACK_CODEX_MODEL: '', CODEX_HOME: cfgHome });
+    expect(tomlPinned.status).toBe(1);
+    expect(tomlPinned.rows.patch.status).toBe('FAIL');
   });
 
   test('an empty installed-host set is never ok: claude is required and FAILs', () => {
@@ -313,14 +332,83 @@ describe('gstack-doctor --check', () => {
     expect(row(f, ['--for', 'autoplan']).rows.browser.status).toBe('SKIP');
   });
 
-  test('cso: optional by default (SKIP, never silent), required by --for cso', () => {
+  test('browser probe honors chromiumSandbox policy, GSTACK_CHROMIUM_PATH, non-POSIX timeout fallback, and prioritizes fatal diagnostic lines', () => {
     const f = makeFixture();
-    expect(row(f, []).rows.cso).toEqual({ status: 'SKIP', rest: '(optional; toolchain absent or helper not built)' });
-    const r = row(f, ['--for', 'cso']);
-    expect(r.rows.cso.status).toBe('FAIL');
-    expect(r.trailer).toBe('gstack: fail cso');
-    for (const name of ['gstack-cso-launcher', 'gstack-cso-core']) write(path.join(f.root, 'bin', name + EXE), '#!/bin/sh\necho cso\n', 0o755);
-    expect(row(f, ['--for', 'cso']).rows.cso.status).toBe('PASS');
+    installCodex(f);
+    const optsFile = path.join(f.root, 'doctor-launch-opts.json');
+    const customChromium = path.join(f.root, 'custom-chromium');
+    write(path.join(f.root, 'node_modules/playwright/index.js'), [
+      'const fs = require("fs");',
+      'module.exports.chromium = { launch: async (o) => {',
+      '  fs.writeFileSync(' + JSON.stringify(optsFile) + ', JSON.stringify(o ?? {}));',
+      '  return { version: () => "159.0.8154.6", close: async () => {}, newPage: async () => ({ setContent: async () => {}, title: async () => "gstack smoke test" }) };',
+      '} };',
+    ].join('\n'));
+    const ok = row(f, ['--for', 'qa'], { GSTACK_CHROMIUM_NO_SANDBOX: '1', GSTACK_CHROMIUM_PATH: customChromium });
+    expect(ok.status, ok.out).toBe(0);
+    const opts = JSON.parse(fs.readFileSync(optsFile, 'utf8'));
+    expect(opts.chromiumSandbox).toBe(false);
+    expect(opts.handleSIGTERM).toBe(false);
+    expect(opts.executablePath.replace(/\\/g, '/')).toBe(customChromium.replace(/\\/g, '/'));
+
+    const nonRootHost = process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0 && !fs.existsSync('/.dockerenv');
+    if (nonRootHost) {
+      const def = row(f, ['--for', 'qa'], { GSTACK_CHROMIUM_NO_SANDBOX: '0', CI: '', CONTAINER: '' });
+      expect(def.status, def.out).toBe(0);
+      expect(JSON.parse(fs.readFileSync(optsFile, 'utf8')).chromiumSandbox).toBe(true);
+    }
+
+    const badTimeoutDir = path.join(f.home, 'bad-timeout');
+    write(path.join(badTimeoutDir, 'timeout'), '#!/usr/bin/env bash\necho "ERROR: Invalid syntax."\nexit 1\n', 0o755);
+    const jsonRes = doctor(f, ['--check', '--require', 'browser', '--json'], { PATH: badTimeoutDir + path.delimiter + (process.env.PATH ?? '') });
+    expect(jsonRes.status, jsonRes.out).toBe(0);
+    const parsed = JSON.parse(jsonRes.out);
+    expect(parsed.rows.find((x: { id: string }) => x.id === 'browser')?.status).toBe('PASS');
+
+    const homePosix = f.home.replace(/\\/g, '/');
+    write(path.join(f.root, 'node_modules/playwright/index.js'),
+      'module.exports.chromium = { launch: async () => { throw new Error(' + JSON.stringify('[ERROR:bus.cc] benign dbus noise\n[pid=9][err] ' + homePosix + '/cache/chrome: error while loading shared libraries: libglib-2.0.so.0: cannot open shared object file') + '); } };');
+    const broken = row(f, ['--for', 'qa']);
+    expect(broken.status).toBe(1);
+    expect(broken.rows.browser.status).toBe('FAIL');
+    expect(broken.rows.browser.rest).toContain('libglib-2.0.so.0');
+    expect(broken.rows.browser.rest).toContain('~/cache/chrome');
+    expect(broken.rows.browser.rest).not.toContain(homePosix + '/cache/chrome');
+    expect(broken.rows.browser.rest).not.toContain('bus.cc');
+    const brokenJson = doctor(f, ['--check', '--require', 'browser', '--json']);
+    expect(brokenJson.status).toBe(1);
+    const parsedBroken = JSON.parse(brokenJson.out);
+    const browserRow = parsedBroken.rows.find((x: { id: string }) => x.id === 'browser');
+    expect(browserRow?.detail).toContain('~/cache/chrome');
+    expect(browserRow?.detail).not.toContain(homePosix + '/cache/chrome');
+
+    // Checkout directly under HOME masks HOME in both text and JSON browser fix fields.
+    const parentOfRoot = path.dirname(f.root);
+    const parentPosix = parentOfRoot.replace(/\\/g, '/');
+    const underHome = row(f, ['--for', 'qa'], { HOME: parentOfRoot });
+    expect(underHome.rows.browser.status).toBe('FAIL');
+    expect(underHome.rows.browser.rest).toContain('fix: ~/gstack/bin/gstack-browser-ensure');
+    expect(underHome.rows.browser.rest).not.toContain(parentPosix);
+    const underHomeJson = JSON.parse(doctor(f, ['--check', '--require', 'browser', '--json'], { HOME: parentOfRoot }).out);
+    const underHomeRow = underHomeJson.rows.find((x: { id: string }) => x.id === 'browser');
+    expect(underHomeRow?.fix).toBe('~/gstack/bin/gstack-browser-ensure');
+    expect(underHomeRow?.fix).not.toContain(parentPosix);
+
+    // Portable in-process watchdog bounds hung probe even with a non-POSIX timeout stub.
+    write(path.join(f.root, 'node_modules/playwright/index.js'), [
+      'module.exports.chromium = { launch: async () => ({',
+      '  version: () => "159.0.8154.6",',
+      '  newPage: async () => ({ setContent: async () => {}, title: async () => "gstack smoke test" }),',
+      '  close: async () => new Promise(() => { setInterval(() => {}, 10000); }),',
+      '}) };',
+    ].join('\n'));
+    const hung = doctor(f, ['--check', '--require', 'browser', '--json'], {
+      PATH: badTimeoutDir + path.delimiter + (process.env.PATH ?? ''),
+      GSTACK_BROWSER_PROBE_TIMEOUT_MS: '400',
+    });
+    expect(hung.status).toBe(1);
+    const parsedHung = JSON.parse(hung.out);
+    expect(parsedHung.rows.find((x: { id: string }) => x.id === 'browser')?.detail).toContain('timed out');
   });
 
   test('state root: GSTACK_EPHEMERAL=1 reports durable=no in --check (PASS) and warns in the dashboard', () => {
@@ -349,7 +437,7 @@ describe('gstack-doctor --check', () => {
     expect(json.ok).toBe(false);
     expect(json.failed).toEqual(['runtime']);
     expect(json.required).toEqual(['claude', 'codex', 'patch', 'runtime', 'pins', 'state-root', 'privacy', 'cores', 'revision', 'floor', 'wrapper']);
-    expect(json.rows.map((x: { id: string }) => x.id)).toEqual(['claude', 'codex', 'patch', 'codex-cli', 'browse-bundle', 'browser', 'cso', 'helpers', 'runtime', 'pins', 'state-root', 'privacy', 'cores', 'revision', 'floor', 'wrapper']);
+    expect(json.rows.map((x: { id: string }) => x.id)).toEqual(['claude', 'codex', 'patch', 'codex-cli', 'browse-bundle', 'browser', 'helpers', 'runtime', 'pins', 'state-root', 'privacy', 'cores', 'revision', 'floor', 'wrapper']);
     const runtime = json.rows.find((x: { id: string }) => x.id === 'runtime');
     expect(runtime.status).toBe('FAIL');
     expect(runtime.code).toBe('RUNTIME_BELOW_MINIMUM');
@@ -360,6 +448,37 @@ describe('gstack-doctor --check', () => {
     const ok = JSON.parse(doctor(f, ['--json']).out.trim());
     expect(ok.ok).toBe(true);
     expect(ok.trailer).toBe(`gstack: ok ${VERSION} for=installed-hosts:claude,codex`);
+  });
+
+  test('--for <niche-skill> fails when the host lacks the requested skill even if office-hours is disabled', () => {
+    const f = makeFixture();
+    const claudeDest = path.join(f.home, '.claude/skills');
+    // Simulate a current Core install with office-hours disabled and retro/document-release absent.
+    fs.rmSync(path.join(claudeDest, 'office-hours'), { recursive: true, force: true });
+    const missingRetro = row(f, ['--for', 'retro']);
+    expect(missingRetro.status).toBe(1);
+    expect(missingRetro.rows.claude.status).toBe('FAIL');
+    expect(missingRetro.rows.claude.rest).toContain("missing skill 'retro'");
+    expect(missingRetro.rows.claude.rest).toContain('--include retro');
+
+    const missingDoc = row(f, ['--for', 'document-release']);
+    expect(missingDoc.status).toBe(1);
+    expect(missingDoc.rows.claude.status).toBe('FAIL');
+    expect(missingDoc.rows.claude.rest).toContain("missing skill 'document-release'");
+    expect(missingDoc.rows.claude.rest).toContain('--include document-release');
+    write(path.join(claudeDest, 'document-release/SKILL.md'), '---\nname: document-release\n---\n');
+    const present = row(f, ['--for', 'document-release']);
+    expect(present.status, present.out).toBe(0);
+    expect(present.rows.claude.status).toBe('PASS');
+    // Host-skipped skills (codex on Codex, claude-code on Claude) and connect-chrome alias pass on full installs.
+    installCodex(f);
+    write(path.join(claudeDest, 'codex/SKILL.md'), '---\nname: codex\n---\n');
+    const codexCheck = row(f, ['--for', 'codex']);
+    expect(codexCheck.rows.codex.status, codexCheck.out).toBe('PASS');
+    write(path.join(claudeDest, 'open-gstack-browser/SKILL.md'), '---\nname: open-gstack-browser\n---\n');
+    const chromeCheck = row(f, ['--for', 'connect-chrome']);
+    expect(chromeCheck.rows.claude.status, chromeCheck.out).toBe('PASS');
+    expect(chromeCheck.rows.codex.status, chromeCheck.out).toBe('PASS');
   });
 
   test('usage: --for with --require, an unknown skill or component, and a flag without a value exit 2', () => {

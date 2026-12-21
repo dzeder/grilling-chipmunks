@@ -3,10 +3,10 @@ name: build-check
 preamble-tier: 1
 version: 0.1.0
 description: |
-  Use when coding: run the checks and tests /ship picks until green.
-  Build loop: run the repo's checks and the tests /ship would pick, fix, repeat.
+  Use when coding: run the checks and tests /gstack-ship picks until green.
+  Build loop: run the repo's checks and the tests /gstack-ship would pick, fix, repeat.
   Never green when no test covers a change. Fits "check my work", "run the
-  checks", "make it green", or after each change before /ship. (gstack)
+  checks", "make it green", or after each change before /gstack-ship. (gstack)
 triggers:
   - run the checks
   - make the tests pass
@@ -44,8 +44,8 @@ the user and ask whether to fix it first or commit anyway.
 
 # /build-check — build, check, fix, repeat
 
-Use this while building, before /ship. It runs checks and fixes code. It never
-reviews, bumps a version, pushes, or opens a PR: that is /ship. A changelog entry
+Use this while building, before /gstack-ship. It runs checks and fixes code. It never
+reviews, bumps a version, pushes, or opens a PR: that is /gstack-ship. A changelog entry
 the repo expects with a change is part of the change.
 
 ## 1. See what will run
@@ -77,13 +77,18 @@ C="{{RUNTIME_ROOT}}/bin/gstack-checks"; "$C" run
 One line per check: `CHECK <name> <VERDICT> <secs>`, at most 40 failing lines
 and a log path. Exit 0 is green; only `PASS` is green.
 
-- `FAIL`: fix the code under test. A changed source file breaking an untouched
-  test is your bug, not a pre-existing one. Call a red "possibly pre-existing"
-  only if it was already red on your first `run` this session, before any edit.
+- `FAIL`: treat the failure as an engineering lead — diagnose whether the
+  implementation, the check or fixture, an assumption, or missing evidence
+  failed, then take the smallest in-scope fix or simplification without
+  expanding into unrelated work. A changed source file breaking an untouched
+  valid test is your bug, not a pre-existing one; preserve the original
+  failure, fix the cause, and verify the result. Call a red "possibly
+  pre-existing" only if it was already red on your first `run` this session,
+  before any edit.
 - `UNMAPPED`: no test covers a touched file. Add a test that does, or map it in
   `.gstack/pregate.json`. `ZERO_RUN`: the selected tests ran nothing; fix the
   selector or the test file. `TOO_BROAD`: the change selects over 300 test
-  files; leave them to /ship's pregate and say so.
+  files; leave them to /gstack-ship's pregate and say so.
 - `ENV` or `TIMEOUT` (exit 2): a missing tool, service, secret or network.
   Report it with the log line; do not fix the environment or work around it.
   A `FAIL` whose own error says a service, secret or env var is missing is
@@ -92,11 +97,15 @@ and a log path. Exit 0 is green; only `PASS` is green.
   `run` after your last edit, before you stop.
 
 Never weaken, skip, delete or edit a test, a checker config or a package.json
-script to get green.
+script to get green. (If a check or fixture itself is proven broken, preserve
+the original failure, repair the measurement without lowering its bar, and
+rerun.)
 
-Stop after 5 runs, when the same failure comes back twice after a fix, or on an
-`ENV`/`TIMEOUT`. Report what is still red and why. Before another fix to a stubborn
-red in your own change, reproduce it in one focused test and trace its root cause.
+Stop on non-progressing churn (failing check/error count stops shrinking, or the
+same root cause recurs after testing its premise), on an `ENV`/`TIMEOUT`
+blocker, or on an explicit user hold — never on an arbitrary run counter alone. Never override an explicit user hold. Report what is still red, what
+was falsified, and the smallest next step. Before another fix to a stubborn red
+in your own change, reproduce it in one focused test and trace its root cause.
 
 ## 3. Hand off
 
@@ -106,5 +115,5 @@ C="{{RUNTIME_ROOT}}/bin/gstack-checks"; "$C" status
 
 `status` reruns nothing. Only `READY_FOR_SHIP tree=<tree> ... not_covered=<lanes>`
 (exit 0) means green at this exact tree. Print that line, name any
-`not_covered` lanes (platform tests /ship's pregate owns), and stop with
-"ready for /ship". `NOT_READY` means run again; never claim green from it.
+`not_covered` items (platform/deferred tests /gstack-ship's pregate owns, or files the declared runner cannot run), and stop with
+"ready for /gstack-ship". `NOT_READY` means run again; never claim green from it.

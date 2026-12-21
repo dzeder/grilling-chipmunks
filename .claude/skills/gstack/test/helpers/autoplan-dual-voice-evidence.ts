@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { isImmutableReadOnlyMode } from '../../bin/gstack-autoplan-snapshot';
 import { loadAutoplanMethodologyBinding } from './autoplan-method-read-audit';
 import { claudeOutsideExecutions } from './outside-voice-evidence';
 
@@ -33,7 +34,7 @@ function block(source: string, needle: string): string {
   return found[0]!;
 }
 export function loadAutoplanDualCommandContract(root: string) {
-  return { probe: block(readFileSync(join(root, 'autoplan/SKILL.md'), 'utf8'), 'echo "CODEX_MODE: $_CODEX_MODE"'),
+  return { probe: block(readFileSync(join(root, 'autoplan/sections/intake-and-preflight.md'), 'utf8'), 'echo "CODEX_MODE: $_CODEX_MODE"'),
     outside: block(readFileSync(join(root, 'autoplan/sections/ceo-phase.md'), 'utf8'), 'run-with-timeout --effort high 540 codex exec') };
 }
 export interface AutoplanDualEvidenceOptions {
@@ -71,7 +72,7 @@ export function autoplanDualVoiceEvidence(transcript: unknown[], options: Autopl
       if (realpathSync(existing) !== existing) return false;
       if (immutable) {
         const stat = lstatSync(file);
-        if (!stat.isFile() || stat.size > 32 * 1024 * 1024 || process.platform !== 'win32' && (stat.mode & 0o777) !== 0o444) return false;
+        if (!stat.isFile() || stat.size > 32 * 1024 * 1024 || (process.platform !== 'win32' && !isImmutableReadOnlyMode(stat.mode))) return false;
       }
       return true;
     } catch { return false; }

@@ -20,8 +20,9 @@ import {
 } from './helpers/skill-contract-fixture';
 
 const setupSrc = fs.readFileSync(path.join(ROOT, 'setup'), 'utf8');
-const settingsHookSrc = fs.readFileSync(path.join(ROOT, 'bin', 'gstack-settings-hook'), 'utf8');
+const settingsHookSrc = fs.readFileSync(path.join(ROOT, 'bin', 'gstack-settings-hook-core.ts'), 'utf8');
 const gateFn = setupSrc.slice(setupSrc.indexOf('_skill_hook_gate() {'), setupSrc.indexOf('\n}\n', setupSrc.indexOf('_skill_hook_gate() {')) + 3);
+const bunPathFn = setupSrc.slice(setupSrc.indexOf('_bun_path() {'), setupSrc.indexOf('\n}\n', setupSrc.indexOf('_bun_path() {')) + 3);
 const gateTimeoutLine = setupSrc.match(/^SKILL_GATE_HOOK_TIMEOUT=.*$/m)?.[0] ?? 'echo "setup has no SKILL_GATE_HOOK_TIMEOUT line" >&2; exit 9';
 
 let state = '', home = '';
@@ -51,6 +52,7 @@ function gate(mode: string, env: Record<string, string> = {}, noTeam = 0, root =
     'SKILL_ROUTE_BIN="$2/bin/gstack-skill-route"',
     `IS_WINDOWS=0; NO_TEAM_MODE=${noTeam}`,
     'SOURCE_GSTACK_DIR="$2"',
+    bunPathFn,
     gateTimeoutLine,
     gateFn,
     `_skill_hook_gate ${key} "$1" ${GATES[key]}`,
@@ -149,6 +151,7 @@ describe('setup: skill hook gates', () => {
     const entries = settings().hooks?.PreToolUse ?? [];
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({ matcher: 'Bash|PowerShell', _gstack_source: 'gstack-destructive-guard' });
+    expect(entries[0].hooks[0].command).toStartWith('env -u BASH_ENV bash ');
     expect(entries[0].hooks[0].command).toEndWith('hosts/claude/hooks/destructive-guard-hook');
     expect(config()).not.toContain('destructive_guard');
     fs.rmSync(settingsFile());
@@ -159,6 +162,66 @@ describe('setup: skill hook gates', () => {
     expect(registered()).toEqual([]);
   });
 
+  test('destructive_guard registered command isolates hostile BASH_ENV before bash starts, and setup clears BASH_ENV for child bash invocations', () => {
+    expect(gate('', {}, 0, ROOT, 'destructive_guard').code).toBe(0);
+    const cmd: string = settings().hooks.PreToolUse[0].hooks[0].command;
+    expect(cmd).toStartWith('env -u BASH_ENV bash ');
+
+    const hostile = path.join(home, 'hostile-bash-env.sh');
+    fs.writeFileSync(hostile, 'echo LEAKED_BASH_ENV\nexit 99\n');
+    const baseEnv = { PATH: process.env.PATH ?? '', HOME: home, GSTACK_STATE_ROOT: state, BASH_ENV: hostile };
+
+    const benign = spawnSync('/bin/sh', ['-c', cmd], {
+      input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'ls -la' } }),
+      env: baseEnv, encoding: 'utf8', timeout: 30_000,
+    });
+    expect(benign.status, benign.stderr).toBe(0);
+    expect(benign.stdout).not.toContain('LEAKED_BASH_ENV');
+
+    const deny = spawnSync('/bin/sh', ['-c', cmd], {
+      input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'rm -rf /' } }),
+      env: baseEnv, encoding: 'utf8', timeout: 30_000,
+    });
+    expect(deny.status, deny.stderr).toBe(0);
+    expect(deny.stdout).not.toContain('LEAKED_BASH_ENV');
+    expect(JSON.parse(deny.stdout.trim()).hookSpecificOutput?.permissionDecision).toBe('deny');
+
+    // setup itself clears BASH_ENV so child bash scripts (e.g. gstack-notes-init) never re-source it.
+    const childTrap = path.join(home, 'child-trap.sh');
+    const proj = path.join(home, 'notes-proj');
+    fs.mkdirSync(proj, { recursive: true });
+    fs.writeFileSync(childTrap, 'if [ -n "${_GSTACK_TEST_PARENT_BASH_ENV:-}" ]; then echo CHILD_SOURCED_BASH_ENV >&2; exit 98; fi\nexport _GSTACK_TEST_PARENT_BASH_ENV=1\n');
+    const notesRes = spawnSync('bash', [path.join(ROOT, 'setup'), '--init-notes', proj], {
+      env: { ...baseEnv, GSTACK_HOME: state, BASH_ENV: childTrap },
+      encoding: 'utf8', timeout: 15_000,
+    });
+    expect(notesRes.status, notesRes.stderr).toBe(0);
+    expect(notesRes.stderr).not.toContain('CHILD_SOURCED_BASH_ENV');
+
+    // On native Windows (IS_WINDOWS=1), Claude Code hooks must keep 'bash <path>' (no env.exe on cmd/PowerShell PATH).
+    const winSettings = path.join(home, 'win-settings.json');
+    const winScript = [
+      'set -e',
+      'log() { printf "%s\n" "$*"; }',
+      'IS_WINDOWS=1; NO_TEAM_MODE=0; _HOOKS_ON_BY_DEFAULT=""; _HOOKS_DEFAULT_OFF_REMOVED=""',
+      'GSTACK_CONFIG="' + ROOT + '/bin/gstack-config"',
+      'SETTINGS_HOOK="' + ROOT + '/bin/gstack-settings-hook"',
+      'SKILL_ROUTE_BIN="' + ROOT + '/bin/gstack-skill-route"',
+      'CODEX_HOOKS_FILE=""; CODEX_HOOKS_READY=0',
+      gateFn,
+      '_skill_hook_gate destructive_guard on GSTACK_DESTRUCTIVE_GUARD PreToolUse "' + ROOT + '/hosts/claude/hooks/destructive-guard-hook" gstack-destructive-guard 10 "destructive check" "Bash|PowerShell"',
+    ].join('\n');
+    const winRes = spawnSync('bash', ['-c', winScript], {
+      env: { ...baseEnv, GSTACK_SETTINGS_FILE: winSettings, BASH_ENV: '' },
+      encoding: 'utf8', timeout: 30_000,
+    });
+    expect(winRes.status, winRes.stderr).toBe(0);
+    const winCmd: string = JSON.parse(fs.readFileSync(winSettings, 'utf8')).hooks.PreToolUse[0].hooks[0].command;
+    expect(winCmd).toStartWith('bash ');
+    expect(winCmd).not.toStartWith('env ');
+    expect(winCmd).toEndWith('hosts/claude/hooks/destructive-guard-hook');
+  });
+
   test('the on-by-default notice prints once, names every switch it turned on and how to turn each off', () => {
     const start = setupSrc.indexOf('_HOOKS_NOTICE_MARKER=');
     const block = setupSrc.slice(start, setupSrc.indexOf('\nfi\n', start) + 4);
@@ -166,12 +229,116 @@ describe('setup: skill hook gates', () => {
       env: { PATH: process.env.PATH ?? '', HOME: home, GSTACK_STATE_ROOT: state }, encoding: 'utf8', timeout: 10_000,
     });
     expect(run('').stdout).toBe('');
-    const first = run(' skill_routing destructive_guard');
+    const first = run(' destructive_guard');
     expect(first.status).toBe(0);
-    expect(first.stdout).toContain("gstack's helper hooks are now on by default. This run turned on: skill_routing destructive_guard");
+    expect(first.stdout).toContain("gstack's helper hooks are now on by default. This run turned on: destructive_guard");
     expect(first.stdout).toContain('Turn one off: gstack-config set <name> off');
-    expect(first.stdout).toContain('--no-skill-contracts, --no-destructive-guard');
-    expect(run(' skill_contracts').stdout).toBe('');
+    expect(first.stdout).toContain('--no-destructive-guard');
+    expect(first.stdout).toContain('--skill-contracts');
+    expect(first.stdout).toContain('--skill-routing');
+    expect(first.stdout).not.toContain('--no-skill-routing');
+    expect(run(' destructive_guard').stdout).toBe('');
+  });
+
+  test('upgrade with skill_routing and skill_contracts unset removes previously default-installed tagged and untagged entries without touching user hooks or other gstack hooks, while explicit skill_contracts: on stays registered', () => {
+    const userPrompt = { hooks: [{ type: 'command', command: '/usr/local/bin/my-prompt-hook', timeout: 5 }] };
+    const userPre = { matcher: 'Bash', hooks: [{ type: 'command', command: '/usr/local/bin/my-pre-hook', timeout: 5 }] };
+    const userStop = { hooks: [{ type: 'command', command: '/usr/local/bin/my-stop-hook', timeout: 5 }] };
+    for (const tagged of [true, false]) {
+      const routeEntry: Record<string, unknown> = {
+        hooks: [{ type: 'command', command: path.join(ROOT, 'hosts', 'claude', 'hooks', 'skill-route-hook'), timeout: 5 }],
+      };
+      const contractEntry: Record<string, unknown> = {
+        hooks: [{ type: 'command', command: path.join(ROOT, 'hosts', 'claude', 'hooks', 'skill-contract-stop-hook'), timeout: 10 }],
+      };
+      if (tagged) {
+        routeEntry._gstack_source = 'gstack-skill-route';
+        contractEntry._gstack_source = 'gstack-skill-contract';
+      }
+      fs.writeFileSync(settingsFile(), JSON.stringify({
+        hooks: {
+          UserPromptSubmit: [userPrompt, routeEntry],
+          PreToolUse: [userPre],
+          Stop: [userStop, contractEntry],
+        },
+      }, null, 2));
+      expect(gate('', {}, 0, ROOT, 'skill_contracts')).toEqual({ code: 0, out: '' });
+      expect(gate('', {}, 0, ROOT, 'destructive_guard').code).toBe(0);
+      expect(gate('', {}, 0, ROOT, 'skill_routing')).toEqual({ code: 0, out: '' });
+      expect(registered('UserPromptSubmit')).toEqual([userPrompt]);
+      const pre = settings().hooks?.PreToolUse ?? [];
+      expect(pre).toHaveLength(2);
+      expect(pre[0]).toEqual(userPre);
+      expect(pre[1].hooks[0].command).toEndWith('hosts/claude/hooks/destructive-guard-hook');
+      expect(settings().hooks?.Stop ?? []).toEqual([userStop]);
+      expect(config()).not.toContain('skill_routing');
+      expect(config()).not.toContain('skill_contracts');
+    }
+
+    // Explicit user opt-in (skill_contracts: on in config.yaml) stays registered on upgrade
+    fs.writeFileSync(path.join(state, 'config.yaml'), 'skill_contracts: on\n');
+    const explicit = gate('', {}, 0, ROOT, 'skill_contracts');
+    expect(explicit.code).toBe(0);
+    expect(explicit.out).toContain('(on via config skill_contracts;');
+    const stopEntries = settings().hooks?.Stop ?? [];
+    expect(stopEntries).toHaveLength(2);
+    expect(stopEntries[1].hooks[0].command).toEndWith('hosts/claude/hooks/skill-contract-stop-hook');
+  });
+
+  test('one-time upgrade notice prints once when default-off removes a previously registered skill_contracts hook, and gstack-config set skill_contracts on reminds to run ./setup --skill-contracts when unregistered', () => {
+    const start = setupSrc.indexOf('_SKILL_CONTRACTS_OFF_MARKER=');
+    const block = setupSrc.slice(start, setupSrc.indexOf('\nfi\n', start) + 4);
+    const runNotice = (removed: string) => spawnSync('bash', ['-c', ['log() { printf "%s\\n" "$*"; }', 'QUIET=0', `_HOOKS_DEFAULT_OFF_REMOVED="${removed}"`, block].join('\n')], {
+      env: { PATH: process.env.PATH ?? '', HOME: home, GSTACK_STATE_ROOT: state }, encoding: 'utf8', timeout: 10_000,
+    });
+    expect(runNotice('').stdout).toBe('');
+    const first = runNotice(' skill_contracts');
+    expect(first.status).toBe(0);
+    expect(first.stdout).toContain('skill_contracts (Stop hook) is now off by default');
+    expect(first.stdout).toContain('./setup --skill-contracts');
+    expect(first.stdout).toContain('gstack-skill-contract check');
+    expect(runNotice(' skill_contracts').stdout).toBe('');
+
+    const cfgSetUnreg = spawnSync(path.join(ROOT, 'bin', 'gstack-config'), ['set', 'skill_contracts', 'on'], {
+      env: { PATH: process.env.PATH ?? '', HOME: home, GSTACK_STATE_ROOT: state, GSTACK_SETTINGS_FILE: settingsFile() },
+      encoding: 'utf8',
+      timeout: 30_000,
+    });
+    expect(cfgSetUnreg.status).toBe(0);
+    expect(cfgSetUnreg.stderr).toContain('note: run ./setup --skill-contracts to register the Stop hook');
+
+    fs.writeFileSync(settingsFile(), JSON.stringify({
+      hooks: { Stop: [{ hooks: [{ type: 'command', command: path.join(ROOT, 'hosts', 'claude', 'hooks', 'skill-contract-stop-hook'), timeout: 10 }] }] },
+    }));
+    const cfgSetReg = spawnSync(path.join(ROOT, 'bin', 'gstack-config'), ['set', 'skill_contracts', 'on'], {
+      env: { PATH: process.env.PATH ?? '', HOME: home, GSTACK_STATE_ROOT: state, GSTACK_SETTINGS_FILE: settingsFile() },
+      encoding: 'utf8',
+      timeout: 30_000,
+    });
+    expect(cfgSetReg.status).toBe(0);
+    expect(cfgSetReg.stderr).not.toContain('run ./setup --skill-contracts');
+  });
+
+  test('failed removal of a Claude hook warns with exit code and retry command without echoing raw settings text', () => {
+    fs.writeFileSync(settingsFile(), '{"env":{"API_KEY":unquoted_secret_sentinel}}');
+    const g = gate('', {}, 0, ROOT, 'skill_routing');
+    expect(g.code).toBe(0);
+    expect(g.out).toContain("warning: could not remove gstack's UserPromptSubmit hook (gstack-skill-route) (exit 3) — rerun:");
+    expect(g.out).toContain('remove-source --source gstack-skill-route');
+    expect(g.out).not.toContain('unquoted_secret_sentinel');
+    expect(g.out).not.toContain('rerun ./setup');
+  });
+
+  test('explicit opt-in via config registers skill-route-hook without a flag', () => {
+    const set = spawnSync(path.join(ROOT, 'bin', 'gstack-config'), ['set', 'skill_routing', 'on'], {
+      env: { PATH: process.env.PATH ?? '', HOME: home, GSTACK_STATE_ROOT: state }, encoding: 'utf8', timeout: 30_000,
+    });
+    expect(set.status).toBe(0);
+    const g = gate('');
+    expect(g.code).toBe(0);
+    expect(g.out).toContain('on via config skill_routing');
+    expect(registered()).toHaveLength(1);
+    expect(registered()[0].hooks[0].command).toEndWith('hosts/claude/hooks/skill-route-hook');
   });
 });
 
@@ -234,14 +401,14 @@ describe('SWITCH_DEFAULT is the one default (a flip PR changes one line)', () =>
     expect(config()).toBe('');
   }
 
-  test('pin: skill_routing defaults to on today (a flip PR changes lib/skill-route.ts line 47 and this pin)', () => {
-    expect(original.split('\n')[46]).toBe("  skill_routing: 'on',");
-    expect(SWITCH_DEFAULT.skill_routing).toBe('on');
+  test('pin: skill_routing defaults to off today (a flip PR changes lib/skill-route.ts line 47 and this pin)', () => {
+    expect(original.split('\n')[46]).toBe("  skill_routing: 'off',");
+    expect(SWITCH_DEFAULT.skill_routing).toBe('off');
   });
 
-  test('pin: skill_contracts defaults to on today (a flip PR changes lib/skill-route.ts line 48 and this pin)', () => {
-    expect(original.split('\n')[47]).toBe("  skill_contracts: 'on',");
-    expect(SWITCH_DEFAULT.skill_contracts).toBe('on');
+  test('pin: skill_contracts defaults to off today (a flip PR changes lib/skill-route.ts line 48 and this pin)', () => {
+    expect(original.split('\n')[47]).toBe("  skill_contracts: 'off',");
+    expect(SWITCH_DEFAULT.skill_contracts).toBe('off');
   });
 
   test('pin: destructive_guard defaults to on today (a flip PR changes lib/skill-route.ts line 49 and this pin)', () => {
@@ -429,13 +596,13 @@ describe('setup: the autoplan_gate switch (GST-1666) registers Stop, and PreTool
 
 describe('setup: both skill gates register the hook timeout lib/skill-gates.ts derives (GST-1615)', () => {
   test('source: one SKILL_GATE_HOOK_TIMEOUT from gstack-skill-gates hook-timeout, passed to both gates', () => {
-    expect(gateTimeoutLine).toBe('SKILL_GATE_HOOK_TIMEOUT="$(bun --no-env-file --config="${GSTACK_BUN_CONFIG:-/dev/null}" "$SOURCE_GSTACK_DIR/bin/gstack-skill-gates" hook-timeout 2>/dev/null || true)"');
+    expect(gateTimeoutLine).toBe('SKILL_GATE_HOOK_TIMEOUT="$(bun --no-env-file --config="${GSTACK_BUN_CONFIG:-/dev/null}" "$(_bun_path "$SOURCE_GSTACK_DIR/bin/gstack-skill-gates")" hook-timeout 2>/dev/null || true)"');
     expect(setupSrc).toContain('"$CEO_REVIEW_GATE_STOP" gstack-ceo-review-gate "$SKILL_GATE_HOOK_TIMEOUT" \\');
     expect(setupSrc).not.toMatch(/gstack-(ceo-review|autoplan)-gate \d/);
   });
 
   test('the setup line evaluates to HOOK_TIMEOUT_S', () => {
-    const r = spawnSync('bash', ['-c', `SOURCE_GSTACK_DIR="$1"\n${gateTimeoutLine}\nprintf %s "$SKILL_GATE_HOOK_TIMEOUT"`, 'gate', ROOT], { env: { PATH: process.env.PATH ?? '', HOME: home }, encoding: 'utf8', timeout: 30_000 });
+    const r = spawnSync('bash', ['-c', `SOURCE_GSTACK_DIR="$1"\n${bunPathFn}${gateTimeoutLine}\nprintf %s "$SKILL_GATE_HOOK_TIMEOUT"`, 'gate', ROOT], { env: { PATH: process.env.PATH ?? '', HOME: home }, encoding: 'utf8', timeout: 30_000 });
     expect(r.stdout).toBe(String(HOOK_TIMEOUT_S));
   });
 });

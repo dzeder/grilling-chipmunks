@@ -12,20 +12,23 @@
  */
 import { spawnSync } from './spawn-sync';
 import * as fs from 'node:fs';
+import { isLabSession } from './lab-provenance';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { mergeChangelogs, parseChangelog } from './changelog-check';
 import { MIN_POLL_MS, pollDelayMs } from './gh-poll';
 import { fragmentSlug, readFragments } from './changelog-fragments';
 import { restamp, versionAtRef } from './restamp';
-import { acquireLandLock, lockLabel, readLock, writeLock, type LandLockPhase } from '../crew/lib/ship-queue-land-lock';
+import { acquireLandLock, lockLabel, ownsLock, readLock, writeLock, type LandLockPhase } from '../crew/lib/ship-queue-land-lock';
 import { matchesAny, type ShipPolicy } from './ship-policy';
 import { ciAtHead, loadBasePolicy, type QueueContext, type StepOutput } from './ship-queue';
 import { QUEUE_DIR_REL, git, writeJsonAtomic, type QueueFailure } from '../crew/lib/ship-queue-gate';
 import { landPlan } from './plan-record';
 import { landMessage, mergeArgs, messageLines } from './squash-message';
 import { withAgentNotes } from './agent-notes';
+import { unresolvedCapStopAt } from './branch-review-rounds';
 import { bindShippedReceipt } from './ship-receipt-depth';
+import { checkWaveConstituentHoldsForContext } from '../crew/lib/ship-queue-train-github';
 import { TERMINAL_STATES, freezeLockCleared, loadReady, loadTrain, rebuildFromNotes, repoIdentity } from '../crew/lib/ship-queue-train-record';
 
 export { LAND_LOCK_REF } from '../crew/lib/ship-queue-land-lock';
@@ -270,10 +273,13 @@ export function census(ctx: QueueContext): StepOutput {
  * its land takes over #n's drift lock and releases it.
  */
 function repair(ctx: QueueContext, policy: ShipPolicy, j: LandJournal | null, file: string, run: string): StepOutput {
+  if (isLabSession(process.env)) {
+    return fail([], { code: 'QUEUE_NOT_READY', message: 'LAB_PR_MUTATION_REFUSED: refusing merge-queue repair push/PR creation from an experimental lab session; roll back to stable gstack first' }, run);
+  }
   const root = ctx.repoRoot;
   if (!j || j.phase !== 'drift' || !j.drift_main || !j.base_sha) return fail([], { code: 'QUEUE_NOT_READY', message: `#${j?.pr ?? '?'} has no drift record; --repair runs only after QUEUE_LAND_DRIFT` }, run);
   const lines = [`REPAIR: #${j.pr} landed on ${j.drift_main.slice(0, 12)} beside a merge outside land`];
-  if (j.repair_pr) return { ok: true, run, lines: [...lines, `REPAIR_PR: #${j.repair_pr} (already open)`, `NEXT: run /ship on #${j.repair_pr}, then gstack-ship-queue land --pr ${j.repair_pr}`] };
+  if (j.repair_pr) return { ok: true, run, lines: [...lines, `REPAIR_PR: #${j.repair_pr} (already open)`, `NEXT: run /gstack-ship on #${j.repair_pr}, then gstack-ship-queue land --pr ${j.repair_pr}`] };
   const dir = policy.changelog_fragments?.dir?.replace(/\/+$/, '');
   if (!dir) return fail(lines, { code: 'QUEUE_NOT_READY', message: 'changelog_fragments is off: write the [Unreleased] entry for the outside merge by hand and land it' }, run);
   git(root, ['fetch', '-q', 'origin', ctx.base]);
@@ -306,13 +312,13 @@ function repair(ctx: QueueContext, policy: ShipPolicy, j: LandJournal | null, fi
       pushed = remote[0]!;
       lines.push(`branch: ${branch} already on origin at ${pushed.slice(0, 12)} (an earlier --repair pushed it); opening or finding its PR`);
     }
-    const pr = ctx.gh(['pr', 'create', '--base', ctx.base, '--head', branch, '--title', `Add a changelog entry for changes merged by hand next to #${j.pr}`, '--body', withAgentNotes(`Adds a CHANGELOG entry for ${outside.length || 'the'} change${outside.length === 1 ? '' : 's'} merged into ${ctx.base} by hand next to #${j.pr}, so the next release lists ${outside.length === 1 ? 'it' : 'them'}.\n\nMerge it like any other pull request; nothing else to do.\n`, `QUEUE_LAND_DRIFT repair (docs/troubleshooting.md#queue-land-drift). Outside commits: ${outside.join(', ') || 'unknown'}.`)]);
+    const pr = ctx.gh(['pr', 'create', '--base', ctx.base, '--head', branch, '--title', `Add a changelog entry for changes merged by hand next to #${j.pr}`, '--body', withAgentNotes(`Adds a CHANGELOG entry for ${outside.length || 'the'} change${outside.length === 1 ? '' : 's'} merged into ${ctx.base} by hand next to #${j.pr}, so the next release lists ${outside.length === 1 ? 'it' : 'them'}.\n\nMerge it like any other pull request; nothing else to do.\n`, `QUEUE_LAND_DRIFT repair (crew/docs/troubleshooting.md#queue-land-drift). Outside commits: ${outside.join(', ') || 'unknown'}.`)]);
     const n = /\/pull\/(\d+)/.exec(`${pr.out}\n${pr.err ?? ''}`)?.[1];
     if (!n) return fail(lines, { code: 'QUEUE_NOT_READY', message: `gh pr create failed: ${(pr.err ?? pr.out).trim().slice(0, 160)}` }, run);
     j.repair_pr = n; writeJsonAtomic(file, j);
     const held = readLock(root);
     if (held.state === 'held' && !held.lock.train && held.lock.pr === j.pr && held.lock.phase === 'drift') writeLock(root, held.sha, { ...held.lock, repair_pr: n });
-    return { ok: true, run, lines: [...lines, `REPAIR_PR: #${n} ${branch} ${pushed}`, `NEXT: run /ship on #${n}, then gstack-ship-queue land --pr ${n} (it takes over #${j.pr}'s drift lock and releases it)`] };
+    return { ok: true, run, lines: [...lines, `REPAIR_PR: #${n} ${branch} ${pushed}`, `NEXT: run /gstack-ship on #${n}, then gstack-ship-queue land --pr ${n} (it takes over #${j.pr}'s drift lock and releases it)`] };
   } finally {
     git(root, ['worktree', 'remove', '--force', wt]);
     fs.rmSync(wt, { recursive: true, force: true });
@@ -321,6 +327,9 @@ function repair(ctx: QueueContext, policy: ShipPolicy, j: LandJournal | null, fi
 
 /** `gstack-ship-queue land --pr <n>`: one resumable pass of the merge step. */
 export function land(ctx: QueueContext, o: LandOptions): StepOutput {
+  if ((!o.dryRun || o.repair) && isLabSession(process.env)) {
+    return fail([], { code: 'QUEUE_NOT_READY', message: 'LAB_PR_MUTATION_REFUSED: refusing gstack-ship-queue land from an experimental lab session; roll back to stable gstack before merging' }, landJournalRel(o.pr));
+  }
   const root = ctx.repoRoot;
   const run = landJournalRel(o.pr);
   const file = path.join(root, run);
@@ -347,13 +356,37 @@ export function land(ctx: QueueContext, o: LandOptions): StepOutput {
   if (!git(root, ['fetch', '-q', 'origin', ctx.base]).ok) return fail(lines, { code: 'QUEUE_BASE_UNFETCHED', message: `cannot fetch origin/${ctx.base}; land checks the receipt against the current base, never a ref it did not refresh`, fix: `fix the fetch (git fetch origin ${ctx.base}), then rerun land` }, run);
   const receipt = bindShippedReceipt(root, `origin/${ctx.base}`, info.body ?? '', o.pr, [pin], mergedResume);
   lines.push(receipt.line, ...(receipt.depthLine ? [receipt.depthLine] : []), ...(receipt.targetedLine ? [receipt.targetedLine] : []));
-  if (!receipt.ok) return fail(lines, { code: receipt.code, message: receipt.message, fix: 'run /ship at the pinned head first' }, run);
+  if (!receipt.ok) return fail(lines, { code: receipt.code, message: receipt.message, fix: 'run /gstack-ship at the pinned head first' }, run);
   if (!policy.changelog_fragments) return fail(lines, { code: 'QUEUE_NOT_READY', message: 'the base policy has changelog_fragments off; land merges only under the key, where ready records the READY receipt it checks' }, run);
   const keys = repoIdentity(root).keys;
   if (!loadReady(keys, o.pr, pin)) rebuildFromNotes(root, ctx.remote ?? 'origin');
   const readyNote = loadReady(keys, o.pr, pin);
   if (!readyNote) return fail(lines, { code: 'QUEUE_NOT_READY', message: `no READY receipt for #${o.pr} at the pin ${pin.slice(0, 12)}; ready checks the pregate and full_e2e evidence land merges on`, fix: `run gstack-ship-queue ready --pr ${o.pr}` }, run);
   if (!mergedResume) {
+    const releaseOwnedPreLock = () => {
+      if (o.dryRun) return;
+      const remote = ctx.remote ?? 'origin';
+      const cur = readLock(root, remote);
+      if (cur.state !== 'held' || !ownsLock(cur.lock, { pr: o.pr }, run)) return;
+      if (cur.lock.phase !== 'waiting' || cur.lock.drift_of) return;
+      if (writeLock(root, cur.sha, { released: true, by: holder, at: now().toISOString() }, remote).ok) {
+        lines.push('LOCK: released');
+      }
+    };
+    const landStop = unresolvedCapStopAt(root, process.env, { branch: info.headRefName, requireBranch: true, head: pin, body: info.body ?? '', base: ctx.base });
+    if (landStop.blocked) {
+      releaseOwnedPreLock();
+      return fail(lines, {
+        code: 'QUEUE_NOT_READY',
+        message: landStop.reason,
+        fix: 'resolve the active owner shipping hold or stop lock before merging',
+      }, run);
+    }
+    const waveHold = checkWaveConstituentHoldsForContext(ctx, info.headRefName, ctx.remote ?? 'origin', keys);
+    if (waveHold) {
+      releaseOwnedPreLock();
+      return fail(lines, waveHold, run);
+    }
     const plan = landPlan({ env: process.env, policyValue: policy.plan_record, record: readyNote.plan, body: info.body ?? '' });
     if (plan.line) lines.push(plan.line);
     if (plan.failure) return fail(lines, plan.failure, run);
@@ -455,6 +488,29 @@ export function land(ctx: QueueContext, o: LandOptions): StepOutput {
       const msg = message(j.reviewed_pin);
       if ('error' in msg) return fail(lines, { code: 'QUEUE_NOT_READY', message: msg.error, fix: MESSAGE_FIX }, run);
       lines.push(...messageLines(msg));
+      const freshInfo = prInfo(ctx, o.pr);
+      if ('code' in freshInfo) {
+        if (!driftOf) lock.release();
+        return fail(lines, freshInfo, run);
+      }
+      if (freshInfo.state !== 'OPEN') {
+        if (!driftOf) lock.release();
+        return fail(lines, { code: 'QUEUE_NOT_READY', message: `#${o.pr} is ${freshInfo.state}` }, run);
+      }
+      if (freshInfo.baseRefName && freshInfo.baseRefName !== ctx.base) {
+        if (!driftOf) lock.release();
+        return fail(lines, { code: 'QUEUE_NOT_READY', message: `#${o.pr} targets ${freshInfo.baseRefName}, not ${ctx.base}` }, run);
+      }
+      const postWaitStop = unresolvedCapStopAt(root, process.env, { branch: freshInfo.headRefName, requireBranch: true, head: j.reviewed_pin, body: freshInfo.body ?? '', base: ctx.base });
+      if (postWaitStop.blocked) {
+        if (!driftOf) lock.release();
+        return fail(lines, { code: 'QUEUE_NOT_READY', message: postWaitStop.reason, fix: 'resolve the active owner shipping hold or stop lock before merging' }, run);
+      }
+      const postWaitWaveHold = checkWaveConstituentHoldsForContext(ctx, freshInfo.headRefName || j.branch, ctx.remote ?? 'origin', keys);
+      if (postWaitWaveHold) {
+        if (!driftOf) lock.release();
+        return fail(lines, postWaitWaveHold, run);
+      }
       const fm = setLock('merging');
       if (fm) return fail(lines, fm, run);
       const m = ctx.gh(mergeArgs(o.pr, j.stamp_commit!, msg));

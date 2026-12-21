@@ -94,8 +94,8 @@ describe('compact QA bootstrap preserves native detection', () => {
   });
 });
 
-async function runRecipe(marker: string, options: { flow?: boolean; hostname?: string; response?: string } = {}) {
-  const scripts = [...method.matchAll(/aside repl '([\s\S]*?)'\n```/g)].map(match => match[1]);
+async function runRecipe(marker: string, options: { flow?: boolean; hostname?: string; response?: string; rejectLoad?: boolean; dropHookAfterLoad?: boolean; redirectOnCommit?: boolean; postLoadError?: boolean } = {}) {
+  const scripts = [...method.matchAll(/(?:aside repl|gstack-aside-repl --out \S+) '([\s\S]*?)'\n```/g)].map(match => match[1]);
   const matches = scripts.filter(script => script.includes(marker));
   expect(matches).toHaveLength(1);
   let script = matches[0];
@@ -104,32 +104,74 @@ async function runRecipe(marker: string, options: { flow?: boolean; hostname?: s
   const output: string[] = [];
   const hostname = options.hostname ?? 'localhost';
   const origin = `http://${hostname}:3000`;
-  const listeners = new Map<string, (event: any) => void>();
-  const window: any = { addEventListener: (name: string, fn: (event: any) => void) => listeners.set(name, fn) };
-  const pageConsole = { error: (...args: unknown[]) => events.push({ name: 'console', value: args }) };
+  let listeners = new Map<string, Array<(event: any) => void>>();
+  let listenerCounts = { error: 0, unhandledrejection: 0 };
+  const makeWindow = () => {
+    listeners = new Map();
+    listenerCounts = { error: 0, unhandledrejection: 0 };
+    return {
+      addEventListener: (name: string, fn: (event: any) => void) => {
+        const list = listeners.get(name) ?? [];
+        list.push(fn);
+        listeners.set(name, list);
+        if (name === 'error' || name === 'unhandledrejection') listenerCounts[name]++;
+      },
+    } as any;
+  };
+  let window = makeWindow();
+  const fire = (name: string, ev: any) => { for (const fn of listeners.get(name) ?? []) fn(ev); };
+  const consoleLogs: Array<{ level: string; message: string }> = [];
   const document = {
     body: { innerText: 'Page text' },
     querySelectorAll: () => ['/ok', '/ok', '/logout', '/signout', '/delete', '/remove', '/cancel', '/unsubscribe']
       .map(relative => ({ href: origin + relative })).concat([{ href: 'https://other.example/foreign' }]),
   };
+  let hookCalls = 0;
+  let postLoadFired = false;
   const pg = {
-    _sendToTarget: async (name: string, value: any) => {
-      events.push({ name, value });
-      if (name === 'Page.addScriptToEvaluateOnNewDocument') new Function('window', 'console', value.source)(window, pageConsole);
+    // Raw CDP (_sendToTarget) and page.on('console') are intentionally omitted so any call fails fast.
+    console: { logs: async () => consoleLogs },
+    goto: async (_url: string, value: any) => {
+      events.push({ name: 'goto', value });
+      consoleLogs.push({ level: 'error', message: 'load failure' }, { level: 'log', message: 'not an error' });
     },
-    goto: async () => {
-      events.push({ name: 'goto' });
-      pageConsole.error('load failure');
-      listeners.get('error')?.({ message: 'uncaught failure' });
-      listeners.get('unhandledrejection')?.({ reason: { message: 'promise failure' } });
+    waitForLoadState: async (state?: string) => {
+      events.push({ name: 'load', value: state });
+      if (options.rejectLoad) throw new Error('Timeout waiting for load');
+      if (options.dropHookAfterLoad) {
+        delete window.__gstackErrs;
+        return;
+      }
+      fire('error', { message: 'uncaught failure' });
+      fire('unhandledrejection', { reason: { message: 'promise failure' } });
     },
-    screenshot: async (value: any) => events.push({ name: 'screenshot', value }),
+    setViewportSize: async (value: any) => { events.push({ name: 'setViewportSize', value }); },
+    screenshot: async (value: any) => {
+      events.push({ name: 'screenshot', value });
+      if (options.postLoadError && !postLoadFired) {
+        postLoadFired = true;
+        fire('error', { message: 'post-load failure' });
+      }
+      return Buffer.from('shot');
+    },
     locator: (ref: string) => ({ click: async () => events.push({ name: 'click', value: ref }) }),
-    evaluate: async (fn: Function) => new Function('window', 'document', 'location', `return (${fn.toString()})();`)(window, document, { origin, hostname }),
+    evaluate: async (fn: Function | string) => {
+      if (typeof fn !== 'function') throw new Error('CSP: pg.evaluate requires a function, not a string');
+      const src = fn.toString();
+      if (src.includes('addEventListener')) {
+        hookCalls++;
+        events.push({ name: 'hook', value: hookCalls });
+        if (options.redirectOnCommit && hookCalls === 1) {
+          window = makeWindow();
+          throw new Error('Execution context was destroyed, most likely because of a navigation');
+        }
+      }
+      return new Function('window', 'document', 'location', `return (${src})();`)(window, document, { origin, hostname });
+    },
     url: () => origin,
   };
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-  await new AsyncFunction('openTab', 'closeTab', 'snapshot', 'console', 'sleep', 'pwd', 'fetch', 'annotatedScreenshot', 'fs', 'path', 'Buffer', script)(
+  await new AsyncFunction('openTab', 'closeTab', 'snapshot', 'console', 'sleep', 'pwd', 'fetch', 'annotatedScreenshot', 'fs', 'path', 'Buffer', 'saveArtifact', script)(
     async (url: string) => { events.push({ name: 'open', value: url }); return pg; },
     async (page: unknown) => { expect(page).toBe(pg); events.push({ name: 'close' }); },
     async (_page: unknown, value: unknown) => { events.push({ name: 'snapshot', value }); return { tree: '[ref=e12] Save', diff: 'Saved' }; },
@@ -140,11 +182,12 @@ async function runRecipe(marker: string, options: { flow?: boolean; hostname?: s
     async () => ({ base64Image: Buffer.from('image').toString('base64') }),
     { writeFile: async (file: string, bytes: Buffer) => events.push({ name: 'writeFile', value: { file, bytes: bytes.toString() } }) },
     path.posix, Buffer,
+    (name: string, data: Buffer | string) => events.push({ name: 'saveArtifact', value: { name, bytes: data.toString() } }),
   );
   expect(events[0].name).toBe('open');
   expect(events.at(-1)?.name).toBe('close');
   expect(output.at(-1)).toBe('GSTACK_STEP_OK');
-  return { events, output };
+  return { events, output, listenerCounts };
 }
 
 describe('compact QA browser recipes retain native operations', () => {
@@ -177,7 +220,7 @@ describe('compact QA browser recipes retain native operations', () => {
       'Time caps include checkpoints and evidence',
       'stop probing and report unfinished coverage, never skip checkpoints',
       'For /qa and /qa-only, choose Full, Quick or Regression',
-      "/review and /ship keep their caller's smoke and plan bounds",
+      "/review and /gstack-ship keep their caller's smoke and plan bounds",
       'Resolve conflicting depth flags by asking before probes',
       'Diff-aware selects scope, not another pass',
       'After selecting and isolating a browser surface',
@@ -245,7 +288,9 @@ describe('compact QA browser recipes retain native operations', () => {
     expectTokens(verify, ['`flow = true`'], 'verify');
     for (const contract of ['original reproduction', '`flow = false`', 'Keep the error hook',
       '`GSTACK_STEP_OK` check', 'fresh screenshot names', 'add a suffix if it exists',
-      'Read the copied screenshot', 'Functional repairs never load this section']) expect(verify).toContain(contract);
+      'Read each `SAVED=` screenshot', 'Per-requirement final-state check',
+      'Expected final state (DOM / API / network)', 'stays `UNVERIFIED`, never `FIXED`',
+      'Functional repairs never load this section']) expect(verify).toContain(contract);
     expect(verify).not.toContain('const HOOK =');
     expect(verify).not.toContain('Phase 5 Drive-a-flow');
     const orient = method.slice(method.indexOf('### Phase 3: Orient'), method.indexOf('### Phase 4: Explore'));
@@ -272,14 +317,18 @@ describe('compact QA browser recipes retain native operations', () => {
     test(flow ? 'interactive before/action/after evidence' : 'page orientation and load-time error capture', async () => {
       const { events, output } = await runRecipe('const flow = false', { flow });
       const names = events.map(event => event.name);
-      expect(names.indexOf('Page.addScriptToEvaluateOnNewDocument')).toBeLessThan(names.indexOf('goto'));
+      expect(events.find(event => event.name === 'goto')?.value).toEqual({ waitUntil: 'commit' });
+      expect(names.indexOf('goto')).toBeLessThan(names.indexOf('hook'));
+      expect(names.indexOf('hook')).toBeLessThan(names.indexOf('load'));
       const screenshots = events.filter(event => event.name === 'screenshot').map(event => event.value);
       expect(screenshots).toEqual(flow ? [
-        { path: 'issue-001-step-1.jpg', type: 'jpeg', quality: 60, fullPage: false },
-        { path: 'issue-001-result.jpg', type: 'jpeg', quality: 60 },
-      ] : [{ path: 'initial.jpg', type: 'jpeg', quality: 60, fullPage: true }]);
+        { type: 'jpeg', quality: 60, fullPage: false },
+        { type: 'jpeg', quality: 60 },
+      ] : [{ type: 'jpeg', quality: 60, fullPage: true }]);
+      expect(events.filter(event => event.name === 'saveArtifact').map(event => event.value)).toEqual(
+        (flow ? ['issue-001-step-1.jpg', 'issue-001-result.jpg'] : ['initial.jpg']).map(name => ({ name, bytes: 'shot' })));
       expect(output).toContain('CONSOLE_ERRORS=["load failure","uncaught: uncaught failure","unhandledrejection: promise failure"]');
-      expect(output).toContain('ASIDE_DIR=/owned-session');
+      expect(output.join('\n')).not.toContain('ASIDE_DIR');
       expect(output).toContain('Page text');
       expect(names.filter(name => name === 'click')).toHaveLength(flow ? 1 : 0);
       if (flow) {
@@ -292,6 +341,28 @@ describe('compact QA browser recipes retain native operations', () => {
     });
   }
 
+  test('load timeout aborts before GSTACK_STEP_OK and missing __gstackErrs still emits a valid error array', async () => {
+    await expect(runRecipe('const flow = false', { rejectLoad: true })).rejects.toThrow('Timeout waiting for load');
+    const { output } = await runRecipe('const flow = false', { dropHookAfterLoad: true });
+    expect(output).toContain('CONSOLE_ERRORS=["load failure"]');
+  });
+
+  test('HOOK is a CSP-safe idempotent arrow function that survives commit-time redirects and avoids duplicate listeners', async () => {
+    // 1. Normal load (no redirect): HOOK runs at commit and post-load without duplicating listeners or resetting __gstackErrs.
+    const normal = await runRecipe('const flow = false', { postLoadError: true });
+    expect(normal.listenerCounts).toEqual({ error: 1, unhandledrejection: 1 });
+    expect(normal.events.filter(e => e.name === 'hook')).toHaveLength(2);
+    expect(normal.output).toContain('CONSOLE_ERRORS=["load failure","uncaught: uncaught failure","unhandledrejection: promise failure","uncaught: post-load failure"]');
+
+    // 2. Immediate client-side redirect on commit: commit-time evaluate throws "Execution context was destroyed",
+    //    script catches it, completes waitForLoadState("load"), re-installs HOOK on the redirected document, and prints GSTACK_STEP_OK.
+    const redirected = await runRecipe('const flow = false', { redirectOnCommit: true, postLoadError: true });
+    expect(redirected.listenerCounts).toEqual({ error: 1, unhandledrejection: 1 });
+    expect(redirected.events.filter(e => e.name === 'hook')).toHaveLength(2);
+    expect(redirected.output).toContain('CONSOLE_ERRORS=["load failure","uncaught: post-load failure"]');
+    expect(redirected.output.at(-1)).toBe('GSTACK_STEP_OK');
+  });
+
   for (const hostname of ['localhost', '127.0.0.1', '0.0.0.0', '[::1]', 'app.localhost', 'app.test', 'example.com', 'app.local']) {
     test(`link checks preserve local-only requests and dangerous-path exclusions (${hostname})`, async () => {
       const { events, output } = await runRecipe('const links =', { hostname });
@@ -302,17 +373,18 @@ describe('compact QA browser recipes retain native operations', () => {
     });
   }
 
-  test('responsive capture restores viewport', async () => {
-    const { events, output } = await runRecipe('Emulation.setDeviceMetricsOverride');
-    expect(events).toContainEqual({ name: 'Emulation.setDeviceMetricsOverride', value: { width: 375, height: 812, deviceScaleFactor: 2, mobile: true } });
-    expect(events).toContainEqual({ name: 'Emulation.clearDeviceMetricsOverride', value: {} });
-    expect(output).toContain('ASIDE_DIR=/owned-session');
+  test('responsive capture sets the phone viewport via setViewportSize', async () => {
+    const { events, output } = await runRecipe('setViewportSize');
+    expect(events).toContainEqual({ name: 'setViewportSize', value: { width: 375, height: 812 } });
+    expect(events).toContainEqual({ name: 'saveArtifact', value: { name: 'page-mobile.jpg', bytes: 'shot' } });
+    expect(output.join('\n')).not.toContain('ASIDE_DIR');
   });
 
-  test('annotated evidence is written inside the Aside session', async () => {
+  test('annotated evidence leaves through saveArtifact, never the deleted session dir (#4784)', async () => {
     const { events, output } = await runRecipe('annotatedScreenshot(pg)');
-    expect(events).toContainEqual({ name: 'writeFile', value: { file: '/owned-session/issue-002.png', bytes: 'image' } });
-    expect(output).toContain('ASIDE_DIR=/owned-session');
+    expect(events).toContainEqual({ name: 'saveArtifact', value: { name: 'issue-002.png', bytes: 'image' } });
+    expect(events.some(event => event.name === 'writeFile')).toBe(false);
+    expect(output.join('\n')).not.toContain('ASIDE_DIR');
   });
 
   test('session API requests retain status and bounded body evidence', async () => {
@@ -322,5 +394,28 @@ describe('compact QA browser recipes retain native operations', () => {
     expect(output).toContain('API_BODY_START');
     expect(output).toContain('x'.repeat(4000));
     expect(output).toContain('API_BODY_END');
+  });
+
+  test('generated canary, browse, and design skills document $B fallback for pre-commit JS exceptions and true mobile emulation without calling _sendToTarget', () => {
+    const repoRoot = path.resolve(import.meta.dir, '..');
+    const canarySkill = fs.readFileSync(path.join(repoRoot, 'canary/SKILL.md'), 'utf8');
+    expect(canarySkill).toContain('$B');
+    expect(canarySkill).toContain('first-parse uncaught-exception capture');
+    expect(canarySkill).toContain('document.readyState');
+    expect(canarySkill).not.toContain('pg._sendToTarget(');
+
+    const browseSkill = fs.readFileSync(path.join(repoRoot, 'browse/SKILL.md'), 'utf8');
+    expect(browseSkill).toContain('pg.setViewportSize');
+    expect(browseSkill).toContain('mobile: true');
+    expect(browseSkill).toContain('fallback browser');
+    expect(browseSkill).not.toContain('pg._sendToTarget(');
+
+    for (const rel of ['design-review/SKILL.md', 'design-taste/SKILL.md', 'design-consultation/SKILL.md']) {
+      const skill = fs.readFileSync(path.join(repoRoot, rel), 'utf8');
+      expect(skill, rel).toContain('--engine browse --browse-bin "$B"');
+      expect(skill, rel).toContain('mobile: true');
+      expect(skill, rel).toContain('$B device');
+      expect(skill, rel).not.toContain('pg._sendToTarget(');
+    }
   });
 });
