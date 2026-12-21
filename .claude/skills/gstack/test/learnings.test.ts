@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
-import { execSync, ExecSyncOptionsWithStringEncoding } from 'child_process';
+import { execSync, ExecSyncOptionsWithStringEncoding, spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
@@ -254,6 +254,13 @@ describe('gstack-learnings-log edge cases', () => {
     const parsed = JSON.parse(fs.readFileSync(f!, 'utf-8').trim());
     expect(parsed.files).toEqual(['src/auth.ts', 'src/db.ts']);
   });
+
+  test('stores a single files string as a one-item list', () => {
+    runLog(JSON.stringify({ skill: 'review', type: 'pitfall', key: 'files-string', insight: 'test', confidence: 7, source: 'observed', files: 'src/auth.ts' }));
+
+    const parsed = JSON.parse(fs.readFileSync(findLearningsFile()!, 'utf-8').trim());
+    expect(parsed.files).toEqual(['src/auth.ts']);
+  });
 });
 
 describe('gstack-learnings-search edge cases', () => {
@@ -301,6 +308,18 @@ describe('gstack-learnings-search edge cases', () => {
     expect(output).toContain('valid');
     expect(output).not.toContain('no key');
     expect(output).not.toContain('no-type');
+  });
+
+  test('a stored row whose files is not a list does not break the search', () => {
+    runLog(JSON.stringify({ skill: 'review', type: 'pattern', key: 'good-row', insight: 'good entry', confidence: 7, source: 'observed' }));
+    const f = findLearningsFile();
+    expect(f).not.toBeNull();
+    fs.appendFileSync(f!, JSON.stringify({ skill: 'review', type: 'pitfall', key: 'string-files', insight: 'files as a string', confidence: 7, source: 'observed', files: 'src/auth.ts', ts: new Date().toISOString() }) + '\n');
+
+    const output = runSearch();
+    expect(output).toContain('good-row');
+    expect(output).toContain('[string-files]');
+    expect(output).toContain('files as a string (files: src/auth.ts)');
   });
 
   test('confidence decay floors at 0 (never negative)', () => {
@@ -388,5 +407,97 @@ describe('gstack-learnings-log refuses HIGH-tier secrets', () => {
     const f = findLearningsFile();
     expect(f).not.toBeNull();
     expect(JSON.parse(fs.readFileSync(f!, 'utf-8').trim()).insight).toBe(insight);
+  });
+});
+
+describe('gstack-learnings-log newline boundary', () => {
+  const entry = (key: string) => JSON.stringify({
+    skill: 'review',
+    type: 'pattern',
+    key,
+    insight: `insight ${key}`,
+    confidence: 6,
+    source: 'observed',
+  });
+  const runViaBash = (script: string, args: string[]) => spawnSync('bash', [path.join(BIN, script), ...args], {
+    cwd: tmpDir,
+    env: { ...process.env, GSTACK_HOME: tmpDir, GSTACK_STATE_ROOT: tmpDir },
+    encoding: 'utf-8',
+    timeout: 15_000,
+  });
+  const log = (key: string) => {
+    const r = runViaBash('gstack-learnings-log', [entry(key)]);
+    expect(r.status, r.stderr).toBe(0);
+  };
+
+  test('preserves both prior and new rows when learnings.jsonl lacks a final newline', () => {
+    log('k1');
+    log('k2');
+    const f = findLearningsFile()!;
+    fs.writeFileSync(f, fs.readFileSync(f, 'utf-8').replace(/\n$/, ''));
+    log('k3');
+
+    const raw = fs.readFileSync(f, 'utf-8');
+    expect(raw.endsWith('\n')).toBe(true);
+    const lines = raw.split('\n').filter(Boolean);
+    expect(lines.map((l) => JSON.parse(l).key)).toEqual(['k1', 'k2', 'k3']);
+    const stats = runViaBash('gstack-learnings-search', ['--stats']);
+    expect(stats.status, stats.stderr).toBe(0);
+    expect(stats.stdout).toContain('TOTAL: 3 entries');
+    expect(stats.stdout).toContain('UNIQUE: 3 (after dedup)');
+  });
+
+  test('adds no blank line when learnings.jsonl already ends with LF or CRLF', () => {
+    log('k1');
+    log('k2');
+    const f = findLearningsFile()!;
+    const afterLf = fs.readFileSync(f, 'utf-8');
+    expect(afterLf.endsWith('\n')).toBe(true);
+    expect(afterLf).not.toContain('\n\n');
+    expect(afterLf.split('\n')).toHaveLength(3);
+
+    fs.writeFileSync(f, afterLf.replace(/\n/g, '\r\n'));
+    log('k3');
+    const afterCrlf = fs.readFileSync(f, 'utf-8');
+    expect(afterCrlf).not.toContain('\n\n');
+    expect(afterCrlf.split('\n').filter(Boolean).map((l) => JSON.parse(l).key)).toEqual(['k1', 'k2', 'k3']);
+  });
+
+  test('writes no leading blank line into an empty existing learnings.jsonl', () => {
+    log('k1');
+    const f = findLearningsFile()!;
+    fs.writeFileSync(f, '');
+    log('k2');
+    const raw = fs.readFileSync(f, 'utf-8');
+    expect(raw.startsWith('{')).toBe(true);
+    expect(raw.endsWith('\n')).toBe(true);
+    expect(raw.split('\n')).toHaveLength(2);
+    expect(JSON.parse(raw).key).toBe('k2');
+  });
+
+  test('keeps the new learning readable after a truncated partial JSON tail', () => {
+    log('k1');
+    const f = findLearningsFile()!;
+    fs.appendFileSync(f, '{"key":"corrupt-tail"');
+    log('k2');
+    const stats = runViaBash('gstack-learnings-search', ['--stats']);
+    expect(stats.status, stats.stderr).toBe(0);
+    expect(stats.stdout).toContain('UNIQUE: 2 (after dedup)');
+    const search = runViaBash('gstack-learnings-search', []);
+    expect(search.status, search.stderr).toBe(0);
+    expect(search.stdout).toContain('[k1]');
+    expect(search.stdout).toContain('[k2]');
+  });
+
+  test('failed append exits non-zero with a clean one-line error instead of a stack trace', () => {
+    log('k1');
+    const f = findLearningsFile()!;
+    fs.rmSync(f);
+    fs.mkdirSync(f);
+    const r = runViaBash('gstack-learnings-log', [entry('k2')]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('gstack-learnings-log: could not append to');
+    expect(r.stderr).toContain('so the learning was not recorded');
+    expect(r.stderr).not.toContain('at appendJsonl');
   });
 });

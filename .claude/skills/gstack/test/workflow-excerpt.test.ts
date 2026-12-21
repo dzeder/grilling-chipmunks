@@ -77,7 +77,7 @@ describe('workflow judge excerpts', () => {
     const order = ['(9.1)', '(9.2)', '(9.2.1)', '(9.3)', '(9.4)'].map(step => cycle.indexOf(step));
     expect(order.every(index => index >= 0)).toBe(true);
     expect(order).toEqual([...order].sort((a, b) => a - b));
-    expect(flat).toContain('**Fixes applied below the cap:** Insert Step 5, affected Steps 6–8 and all of Step 9 before the pending Step 10');
+    expect(flat).toContain('**Fixes applied with continuation authorized:** Insert Step 5, affected Steps 6–8 and all of Step 9 before the pending Step 10');
     const audit = text.slice(text.indexOf('## Step 7:'), text.indexOf('## Step 8:'));
     expect(audit).not.toContain('Scope Challenge');
     expect(flat).toContain('VERIFY_RESULT stays fail');
@@ -122,8 +122,8 @@ describe('workflow judge excerpts', () => {
     expect(flat).toContain('**No edits in this pass:**');
     expectMentions(flat, [['only', 'continue', 'clears']], 'flat');
     expect(flat).toMatch(/\*\*Dispatched reviewer output missing:\*\* stop\b/i);
-    expect(flat).toMatch(/\*\*Third fixing cycle reached \(`CYCLES >= 3`\):\*\* stop\b[^.]*`converged:false`/i);
-    expectMentions(flat, [['do not', 'fourth', 'fixing']], 'flat');
+    expect(flat).toMatch(/\*\*Convergence or cap stop reached \([^)]*`CYCLES >= 2`[^)]*\):\*\* stop\b[^.]*`converged:false`/i);
+    expectMentions(flat, [['do not', 'another', 'fixing']], 'flat');
     expectMentions(flat, [['block', 'failed/unavailable', 'continuation']], 'flat');
   });
 
@@ -191,7 +191,8 @@ describe('workflow judge excerpts', () => {
   });
 
   test('CEO mode handoff precedes its route and spec review stays within persistence', () => {
-    const ceo = readWorkflowExcerpt('plan-ceo-review/SKILL.md', '## Step 0: Nuclear Scope Challenge', '## Review Sections');
+    const fullCeo = readWorkflowExcerpt('plan-ceo-review/SKILL.md', '## Step 0: Nuclear Scope Challenge', '## Review Sections');
+    const ceo = fullCeo.slice(fullCeo.lastIndexOf('## Step 0: Nuclear Scope Challenge'));
     const positions = ['### 0D.', '### 0E. Mode Selection', '**Mode handoff:**',
       'Follow the selected mode\'s route:', '### 0F.', '### 0G. Mode-Specific Analysis',
       '### 0H.', '#### Spec Review Loop', '### 0I. Temporal Interrogation']
@@ -206,7 +207,8 @@ describe('workflow judge excerpts', () => {
   });
 
   test('CEO Step 0 headings follow their sequential execution labels', () => {
-    const ceo = readWorkflowExcerpt('plan-ceo-review/SKILL.md', '## Step 0: Nuclear Scope Challenge', '## Review Sections');
+    const fullCeo = readWorkflowExcerpt('plan-ceo-review/SKILL.md', '## Step 0: Nuclear Scope Challenge', '## Review Sections');
+    const ceo = fullCeo.slice(fullCeo.lastIndexOf('## Step 0: Nuclear Scope Challenge'));
     const labels = [...ceo.matchAll(/^### (0[A-Z](?:-[A-Za-z]+)?)\. /gm)].map(match => match[1]);
     expect(labels).toEqual(['0A', '0B', '0C', '0D', '0E', '0F', '0G', '0H', '0I']);
   });

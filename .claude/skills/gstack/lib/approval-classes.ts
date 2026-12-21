@@ -47,7 +47,6 @@ export function exampleApprovalClassesJson(): string {
       { name: 'upgrade-data-rewrite', description: 'a migration that rewrites existing rows when a user upgrades', migrations: true },
       { name: 'trust-visibility', description: 'who can see or act on data', paths: ['src/auth/**', 'src/visibility/**'], patterns: ['visibility:'], allowed_paths: ['test/**'] },
       { name: 'data-repair', description: 'a command that rewrites user data; explicit and preview-first, never run at upgrade', paths: ['src/commands/repair/**'] },
-      { name: 'default-change', description: 'a default that changes behavior for existing users', patterns: ['DEFAULT_'], allowed_paths: ['test/**', 'docs/**'] },
     ],
   }, null, 2) + '\n';
 }
@@ -154,22 +153,34 @@ const NATIVE_DIFF = ['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--n
 
 /**
  * Files changed between `diffBase` and `head` (the working tree when `head` is omitted), with added lines and blob ids.
- * Fails closed (`unreadable`) when the content diff cannot be read or its added lines disagree with git's numstat count.
+ * Fails closed (`unreadable`) when the content diff cannot be read, git's numstat does not list exactly the changed files,
+ * or a file's added lines disagree with its numstat count.
+ * Both read the diff at --unified=0: with no context git trims the files' shared tail before diffing, which can align a
+ * repeated line (a blank one) differently than at its default context, so a numstat at another context can disagree.
+ * The numstat takes its zero context from diff.context=0, because --unified=0 also turns the patch on, and --no-patch
+ * before git 2.42 then hides the numstat too.
  */
 export function changedFiles(repoRoot: string, diffBase: string, head?: string): ChangedFile[] | { error: string; unreadable: true } {
   const range = head ? [diffBase, head] : [diffBase];
   const names = git(repoRoot, [...NATIVE_DIFF, '--name-status', '-z', ...range], 120_000);
-  const counts = git(repoRoot, [...NATIVE_DIFF, '--numstat', '-z', ...range], 120_000);
+  const counts = git(repoRoot, ['-c', 'diff.context=0', ...NATIVE_DIFF, '--numstat', '-z', ...range], 120_000);
   const diff = git(repoRoot, [...NATIVE_DIFF, '--unified=0', ...range], 120_000);
   if (!names.ok || !counts.ok || !diff.ok) return { error: `git diff ${range.join(' ')} failed; the content diff could not be read`, unreadable: true };
   const added = addedLines(diff.out);
+  const parts = names.out.split('\0').filter(Boolean);
+  const listed = new Set(parts.filter((_, i) => i % 2 === 1));
+  const counted = new Set<string>();
   for (const entry of counts.out.split('\0').filter(Boolean)) {
-    const [n, , file] = entry.split('\t');
-    if (!file || n === '-') continue;
+    const m = /^(\d+|-)\t(?:\d+|-)\t([^]+)$/.exec(entry);
+    if (!m) return { error: `git's line counts for ${range.join(' ')} hold an entry that is not one file's count; the content diff could not be read`, unreadable: true };
+    const n = m[1]!, file = m[2]!;
+    counted.add(file);
+    if (n === '-') continue;
     const got = added.get(file)?.length ?? 0;
     if (got !== Number(n)) return { error: `the content diff for ${file} shows ${got} added line(s) but git counts ${n}; the content diff could not be read`, unreadable: true };
   }
-  const parts = names.out.split('\0').filter(Boolean);
+  const uncounted = [...listed, ...added.keys()].find(f => !counted.has(f)) ?? [...counted].find(f => !listed.has(f));
+  if (uncounted !== undefined) return { error: `git's line counts and the changed files disagree on ${uncounted}; the content diff could not be read`, unreadable: true };
   const out: ChangedFile[] = [];
   for (let i = 0; i + 1 < parts.length; i += 2) {
     const status = parts[i]!.slice(0, 1);

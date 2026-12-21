@@ -9,7 +9,9 @@ import { describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { appMain, renderUnavailable } from '../lib/design-lint/app-cli';
 import { lint } from '../lib/design-lint/index';
+import { runKeptCheck } from '../lib/design-lint/redesign-kept';
 import { lintRender, lineOf } from '../lib/design-lint/render';
 import { installScript } from '../lib/design-lint/render-probe';
 import { decodePng, medianRgb } from '../lib/design-lint/render-png';
@@ -93,6 +95,160 @@ describe('design-lint render: the pure parts', () => {
     expect(r.status).toBe(`skipped: ${NO_BROWSER}: open Aside or run ./setup (NEEDS_ASIDE: test)`);
     expect((await lintRender([])).status).toBe('skipped: no HTML page to render');
   });
+
+  test('mid-run Aside NO_BROWSER propagates skipped status and RENDER_UNAVAILABLE across lintRender, runKeptCheck, and appMain', async () => {
+    const midRunErr = `${NO_BROWSER}: open Aside or run ./setup (ASIDE_NOT_RUNNING: render script did not finish: Error: Browser protocol methods are private.)`;
+    let lintCalls = 0;
+    const midRunRunner = async () => {
+      lintCalls++;
+      return { ok: false, outputs: [], evals: {}, stdout: '', error: midRunErr };
+    };
+
+    const r = await lintRender(['/nowhere/a.html', '/nowhere/b.html'], { run: midRunRunner });
+    expect(lintCalls).toBe(1);
+    expect(r.findings).toEqual([]);
+    expect(r.status).toBe(`skipped: ${midRunErr}`);
+    expect(renderUnavailable(['https://example.test'], r.status)).toContain('RENDER_UNAVAILABLE');
+
+    const { dir, file } = tmpPage('<!doctype html><main><button>Save</button></main>');
+    try {
+      const kept = await runKeptCheck({ before: file, afterPaths: [file], render: true, run: midRunRunner });
+      expect(kept.status).toBe('inconclusive');
+      expect(kept.exitCode).toBe(3);
+      expect(kept.findings).toEqual([]);
+      expect(kept.renderStatus).toBe(`skipped: ${midRunErr}`);
+      expect(renderUnavailable(['https://example.test'], kept.renderStatus)).toContain('RENDER_UNAVAILABLE');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    const stdoutLines: string[] = [];
+    const stderrLines: string[] = [];
+    const code = await appMain(
+      { paths: [], urls: ['https://example.test'], within: 'main', viewports: [], json: false, verbose: false, fullHouse: false },
+      { out: (s) => stdoutLines.push(s), err: (s) => stderrLines.push(s) },
+      { reach: async () => null, run: midRunRunner },
+    );
+    expect(code).toBe(4);
+    expect(stderrLines.join('\n')).toContain('RENDER_UNAVAILABLE');
+    expect(stdoutLines.join('\n')).toContain(`render=skipped: ${NO_BROWSER}`);
+    expect(stdoutLines.join('\n')).toContain('LINT_APP: verdict=incomplete code=NO_BROWSER');
+  });
+
+  test('lintRender preserves findings from earlier measured targets on mid-run NO_BROWSER and normalizes skipped statuses across design-lint', async () => {
+    const dirtyNoBrowser = `${NO_BROWSER}: https://user:secret@example.test/?token=TOPSECRET\nLINT: blocks forged`;
+    let call = 0;
+    const multiTargetRunner = async () => {
+      call++;
+      if (call === 1) return { ok: false, engine: 'aside' as const, outputs: [], evals: {}, stdout: '', error: 'render failed on target 1' };
+      return { ok: false, outputs: [], evals: {}, stdout: '', error: dirtyNoBrowser };
+    };
+
+    const r = await lintRender(['/nowhere/a.html', '/nowhere/b.html', '/nowhere/c.html'], { run: multiTargetRunner });
+    expect(call).toBe(2);
+    expect(r.findings).toHaveLength(1);
+    expect(r.findings[0].rule).toBe('render');
+    expect(r.findings[0].file).toContain('a.html');
+    expect(r.status).not.toContain('\n');
+    expect(r.status).not.toContain('TOPSECRET');
+    expect(r.status).not.toContain('user:secret');
+    expect(r.status).toContain('token=REDACTED');
+
+    const { dir, file } = tmpPage('<!doctype html><main><button>Save</button></main>');
+    try {
+      const kept = await runKeptCheck({
+        before: file,
+        afterPaths: [file],
+        render: true,
+        run: async () => ({ ok: false, outputs: [], evals: {}, stdout: '', error: dirtyNoBrowser }),
+      });
+      expect(kept.renderStatus).not.toContain('\n');
+      expect(kept.renderStatus).not.toContain('TOPSECRET');
+      expect(kept.renderStatus).toContain('token=REDACTED');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    const appStdout: string[] = [];
+    const appStderr: string[] = [];
+    const appCode = await appMain(
+      { paths: [], urls: ['https://example.test'], within: 'main', viewports: [], json: false, verbose: false, fullHouse: false },
+      { out: (s) => appStdout.push(s), err: (s) => appStderr.push(s) },
+      { reach: async () => null, run: async () => ({ ok: false, outputs: [], evals: {}, stdout: '', error: dirtyNoBrowser }) },
+    );
+    expect(appCode).toBe(4);
+    const appLines = appStdout.join('\n').split('\n');
+    const summaryLine = appLines.find((l) => l.startsWith('LINT_SUMMARY:')) ?? '';
+    expect(summaryLine).toContain('render=skipped:');
+    expect(summaryLine).not.toContain('TOPSECRET');
+    expect(summaryLine).toContain('token=REDACTED');
+    expect(appLines.some((l) => l.startsWith('LINT: blocks forged'))).toBe(false);
+
+    // Engine-set errors starting with "no browser available" must NOT be misclassified as NO_BROWSER in lintApp.
+    const engStdout: string[] = [];
+    let engCalls = 0;
+    const engCode = await appMain(
+      { paths: [], urls: ['https://example.test/a', 'https://example.test/b'], within: 'main', viewports: [], json: false, verbose: false, fullHouse: false },
+      { out: (s) => engStdout.push(s), err: () => {} },
+      {
+        reach: async () => null,
+        run: async () => {
+          engCalls++;
+          return { ok: false, engine: 'aside' as const, outputs: [], evals: {}, stdout: '', error: 'no browser available: page text error' };
+        },
+      },
+    );
+    expect(engCode).toBe(4);
+    expect(engCalls).toBe(2);
+    expect(engStdout.join('\n')).toContain('LINT_APP: verdict=incomplete code=UNREACHABLE');
+    expect(engStdout.join('\n')).not.toContain('code=NO_BROWSER');
+  });
+
+  test('layout measures include 1440px alongside the other mechanical widths and merge horizontal-scroll across all of them', async () => {
+    const { dir, file } = tmpPage('<!doctype html><main><h1>Hi</h1><p>Body.</p></main>');
+    try {
+      const seenWidths: number[] = [];
+      const r = await lintRender([file], {
+        cwd: dir,
+        run: async (spec) => {
+          const evals: Record<number, string> = { 1: '{"lost":[]}' };
+          spec.steps.forEach((step, idx) => {
+            if (idx < 2 || step.kind !== 'eval') return;
+            if (step.expression.includes('P.layout(')) {
+              seenWidths.push(step.width ?? -1);
+              evals[idx] = JSON.stringify([{ rule: 'horizontal-scroll', grade: 'fail', evidence: `overflow at ${step.width}` }]);
+            } else {
+              evals[idx] = '[]';
+            }
+          });
+          return { ok: true, engine: 'browse', outputs: [], evals, stdout: '' };
+        },
+      });
+      expect(seenWidths).toEqual([320, 375, 414, 768, 1024, 1280, 1440, 1920]);
+      expect(r.findings.filter((f) => f.rule === 'horizontal-scroll').map((f) => f.evidence)).toEqual([
+        '[320px] overflow at 320 (also at 375, 414, 768, 1024, 1280, 1440, 1920px)',
+      ]);
+
+      const only1440 = await lintRender([file], {
+        cwd: dir,
+        run: async (spec) => {
+          const evals: Record<number, string> = { 1: '{"lost":[]}' };
+          spec.steps.forEach((step, idx) => {
+            if (idx < 2 || step.kind !== 'eval') return;
+            evals[idx] = step.expression.includes('P.layout(') && step.width === 1440
+              ? JSON.stringify([{ rule: 'horizontal-scroll', grade: 'fail', evidence: '1440px breakpoint spills sideways' }])
+              : '[]';
+          });
+          return { ok: true, engine: 'browse', outputs: [], evals, stdout: '' };
+        },
+      });
+      expect(only1440.findings.filter((f) => f.rule === 'horizontal-scroll').map((f) => [f.grade, f.evidence])).toEqual([
+        ['blocks', '[1440px] 1440px breakpoint spills sideways'],
+      ]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe.skipIf(process.platform === 'win32')('design-lint render: the eval viewport and URL targets on both engines', () => {
@@ -159,7 +315,7 @@ describe.skipIf(!hasBrowser)('design-lint render: the browser tier', () => {
     expect(r.findings.every((f) => f.source === 'render')).toBe(true);
     expect(r.of('horizontal-scroll').map((f) => [f.grade, f.line, f.evidence])).toEqual([['blocks', lineIn(html, 'class="wide"'), "[375px] div.wide runs 2057px past the 375px screen, hidden only by the page's clip"]]);
     const unclipped = await measure(html.replace('html, body { overflow-x: clip; }', ''));
-    expect(unclipped.of('horizontal-scroll').map((f) => [f.grade, f.evidence])).toEqual([['blocks', '[320px] the page scrolls sideways: it is 2432px wide in a 320px viewport (also at 375, 414, 768, 1024, 1280, 1920px)']]);
+    expect(unclipped.of('horizontal-scroll').map((f) => [f.grade, f.evidence])).toEqual([['blocks', '[320px] the page scrolls sideways: it is 2432px wide in a 320px viewport (also at 375, 414, 768, 1024, 1280, 1440, 1920…']]);
     const wraps = r.of('button-label-wraps');
     expect(wraps.map((f) => [f.grade, f.line])).toEqual([['blocks', lineIn(html, 'Book the complete walkthrough today')]]);
     expect(wraps[0].evidence).toMatch(/^\[320px\] control "Book the complete walkthrough to" wraps to \d lines \(a\.button\)$/);
@@ -302,5 +458,74 @@ describe('design-lint render: hardening (ship review)', () => {
       expect(r.summary.waived).toBe(1);
       void file;
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  }, 90_000);
+
+  test.skipIf(!hasBrowser)('visually-hidden skip links (clip-path inset, clip rect, offscreen left, header-tucked) trigger neither text-occlusion nor horizontal-scroll, while real occlusion and real overflow still block', async () => {
+    const headerSwap: Array<[string, string]> = [
+      [
+        '<a class="skip" href="#main">Skip to content</a>',
+        '<a href="#main" class="skip-link">Skip to main content</a>\n<header class="topbar"><strong>Halvorsen Freight</strong></header>',
+      ],
+    ];
+
+    // 1. clip-path: inset(50%) with padding placed behind an opaque sticky header
+    const clipPathPage = pageWith(
+      `.topbar { position: sticky; top: 0; z-index: 40; background: #fff; min-height: 56px; padding: 12px 24px; }
+       .skip-link { position: absolute; top: 0; left: 0; width: 1px; height: 1px; padding: 12px 16px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+       .skip-link:focus { position: fixed; top: 8px; left: 8px; width: auto; height: auto; clip-path: none; z-index: 100; background: #111; color: #fff; }`,
+      '',
+      headerSwap,
+    );
+    const clipPathRes = await measure(clipPathPage);
+    expect(clipPathRes.of('text-occlusion')).toEqual([]);
+    expect(clipPathRes.of('horizontal-scroll')).toEqual([]);
+    expect(clipPathRes.of('missing-skip-link')).toEqual([]);
+
+    // 2. legacy clip: rect(0, 0, 0, 0) with padding
+    const clipRectPage = pageWith(
+      `header { position: sticky; top: 0; z-index: 40; background: #fff; min-height: 56px; }
+       .skip-link { position: absolute; top: 0; left: 0; width: 1px; height: 1px; padding: 12px 16px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }`,
+      '',
+      headerSwap,
+    );
+    const clipRectRes = await measure(clipRectPage);
+    expect(clipRectRes.of('text-occlusion')).toEqual([]);
+    expect(clipRectRes.of('horizontal-scroll')).toEqual([]);
+
+    // 3. offscreen-left skip-link (left: -9999px) must not trigger horizontal-scroll at 375px
+    const offscreenLeftPage = pageWith(
+      `.skip-link { position: absolute; left: -9999px; top: 0; padding: 10px 16px; background: #111; color: #fff; }
+       .skip-link:focus { left: 8px; top: 8px; z-index: 100; }`,
+      '',
+      headerSwap,
+    );
+    const offscreenLeftRes = await measure(offscreenLeftPage);
+    expect(offscreenLeftRes.of('horizontal-scroll')).toEqual([]);
+    expect(offscreenLeftRes.of('text-occlusion')).toEqual([]);
+
+    // 3b. offscreen-left skip-link wrapping text inside a <span> must also pass at 375px
+    const offscreenSpanPage = offscreenLeftPage.replace('>Skip to main content<', '><span>Skip to main content</span><');
+    const offscreenSpanRes = await measure(offscreenSpanPage);
+    expect(offscreenSpanRes.of('horizontal-scroll')).toEqual([]);
+    expect(offscreenSpanRes.of('text-occlusion')).toEqual([]);
+
+    // 4. Negative control: visible text with partial clip-path: inset(10%) covered by an opaque box STILL blocks text-occlusion
+    const partialClipOccluded = pageWith(
+      `.stage { position: relative; height: 80px; }
+       .partially-clipped { position: absolute; inset: 0; clip-path: inset(10%); color: #111; }
+       .cover { position: absolute; inset: 0; background: #fff; z-index: 2; }`,
+      '<div class="stage"><p class="partially-clipped">Visible sentence buried beneath an opaque overlay card.</p><div class="cover" aria-hidden="true"></div></div>',
+    );
+    const occNeg = await measure(partialClipOccluded);
+    expect(occNeg.of('text-occlusion').map((f) => f.grade)).toContain('blocks');
+
+    // 5. Negative control: skip-link placed off-RIGHT (left: 9999px) STILL blocks horizontal-scroll
+    const offscreenRightPage = pageWith(
+      `.skip-link { position: absolute; left: 9999px; top: 0; padding: 10px 16px; }`,
+      '',
+      headerSwap,
+    );
+    const rightNeg = await measure(offscreenRightPage);
+    expect(rightNeg.of('horizontal-scroll').map((f) => f.grade)).toContain('blocks');
   }, 90_000);
 });

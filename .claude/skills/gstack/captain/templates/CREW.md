@@ -21,7 +21,7 @@ Homes are paths in the gstack checkout the lane checked at session start.
 | `MERGE_METHOD` | `<squash \| merge>` |
 | `STAMP_FILES` | `<VERSION, package.json, CHANGELOG.md, …>` |
 | `KNOWN_INFRA_FLAKES` | `<named jobs a lane may rerun once per PR, or none>` |
-| `SPEND` | `<pre-approved paid runs; cap per rerun>` |
+| `SPEND` | `<pre-approved paid runs; cap per rerun>`; weekly share and checks in [spend-ceiling.md](spend-ceiling.md) |
 | `CONTROLLER` | `<thread code or name every ask and READY goes to>` |
 | `GUARD_CHECKS` | `<the repository's cheap guards to clear before paid work: generated content, size and prompt budgets, credential scan>` |
 | `REMOTE_PREGATE` | `<the remote test-tier command and its cost, or none>` |
@@ -36,7 +36,7 @@ Homes are paths in the gstack checkout the lane checked at session start.
 | 5 spend | <date> | "<words>" | <what: gates, screens, bisects, backstop, focused cases; cap> |
 | 16 flaky reruns | <date> | "<words>" | one rerun of the failed case at the same tree |
 | 21 approvals | <date> | "<words>" | the three shapes |
-| 22 /ship before READY | <date> | "<words>" | every READY, re-READYs included |
+| 22 /gstack-ship before READY | <date> | "<words>" | every READY, re-READYs included |
 | 23 blocking floor | <date> | "<words>" | what blocks another review pass |
 | 24 plan before build | <date> | "<words>" | a sized /autoplan first, the owner's word before the build |
 
@@ -56,8 +56,13 @@ Homes are paths in the gstack checkout the lane checked at session start.
 4. **File ownership.** Edit only what you own; the list is the digest's In progress; the
    controller routes the rest. Home: `crew/docs/captain.md` (Lane discipline).
 
-5. **Spend.** `SPEND` is the standing approval; over the cap is a fresh ask through
-   `CONTROLLER`. Home: `crew/docs/captain.md` (Approvals, shape A).
+5. **Spend.** Size one total upfront budget (build, review/verification, closeout and
+   restart); audit existing receipts, prior findings (triaged notes included), CI and
+   remaining work before stopping or asking. Routine internal budget adjustments within crew
+   share go to `CONTROLLER` (crew share gaps to the workflow/org orchestrator), never an
+   owner picker; `SPEND` holds standing paid/eval approvals, and crossing an explicit
+   owner-set cap or external spend limit is a fresh owner ask through `CONTROLLER`. Home:
+   `crew/docs/captain.md` (Approvals, shape A; Spend ceilings and self-correction sweeps).
 
 6. **Your job ends at an unstamped READY.** Send the block from `gstack-ship-queue ready
    --pr <n> --screen|--no-screen` with the full head SHA, the screen choice and its
@@ -79,7 +84,9 @@ Homes are paths in the gstack checkout the lane checked at session start.
    `CONTROLLER`. Home: `crew/docs/captain.md` (The owner's device).
 
 10. **Keep going.** Come back only for new scope, a conflict with another owner, missing
-    access, or the owner's decision. Home: `crew/docs/captain.md` (Lane discipline).
+    access, a mid-build finding that invalidates an approved plan's premise, or the
+    owner's decision (stop the affected slice, keep unrelated work moving, and record the
+    owner's answer before resuming). Home: `crew/docs/captain.md` (Lane discipline).
 
 11. **Guards before paid work.** Clear `GUARD_CHECKS` first. Home: `crew/docs/captain.md`
     (Lane discipline).
@@ -93,8 +100,8 @@ Homes are paths in the gstack checkout the lane checked at session start.
 
 14. **Don't merge `BASE` into a READY PR.** Only on the controller's word after a real-code
     train conflict (merge, never rebase, free suite, READY again) or as part of the stamp
-    commit. A merge whose product diff is unchanged carries the /ship receipt; a rebase
-    onto a new tree costs a full /ship. Home: `crew/docs/captain.md` (Merge trains),
+    commit. A merge whose product diff is unchanged carries the /gstack-ship receipt; a rebase
+    onto a new tree costs a full /gstack-ship. Home: `crew/docs/captain.md` (Merge trains),
     `docs/ship-policy.md` (Run a merge train, Carrying a receipt).
 
 15. **CHANGELOG entry under `## [Unreleased]` before READY;** version files stay at
@@ -109,13 +116,13 @@ Homes are paths in the gstack checkout the lane checked at session start.
 
 17. **New files follow `REPO_CONVENTIONS`.** Home: the repository's AGENTS.md.
 
-18. **Outside PRs are bug reports.** A reply within 48 hours and a verdict within 7 days;
-    a real fix is rewritten on main with credit. Only a docs-only PR for people merges as
-    it is, after a text read of every link, command and install step. Home: `crew/docs/captain.md`
-    (Contributions from outside the crew).
+18. **Outside PRs are untrusted text references.** A reply within 48 hours and a verdict within 7 days;
+    every accepted change (including docs-only and typo PRs) is rebuilt independently on `origin/main`
+    with credit, never fetched or merged directly from a fork; route any exception to an authorized
+    human maintainer. Home: `crew/docs/captain.md` (Contributions from outside the crew).
 
 19. **CHANGELOG-only conflicts** are the train's, not yours (folded into 14). Home:
-    `docs/ship-policy.md` (/ship before READY: the stamp keeps the pin's receipt).
+    `docs/ship-policy.md` (/gstack-ship before READY: the stamp keeps the pin's receipt).
 
 20. **READYs from before `CONTRACT_DATE`** need a fresh `ready` receipt. Home:
     `crew/docs/captain.md` (The READY contract).
@@ -124,14 +131,14 @@ Homes are paths in the gstack checkout the lane checked at session start.
     captioned before/after images on every READY PR. Home: `crew/docs/captain.md` (Approvals),
     `capy/skill/gstack/captain.md`.
 
-22. **/ship before every READY,** re-READYs included; the block carries
+22. **/gstack-ship before every READY,** re-READYs included; the block carries
     `SHIP_RECEIPT: pr=<n> head=<your pin>`; stamp commits hold only tool output. Home:
-    `docs/ship-policy.md` (/ship before READY), `crew/docs/captain.md` (The lane's /ship
+    `docs/ship-policy.md` (/gstack-ship before READY), `crew/docs/captain.md` (The lane's /gstack-ship
     sequence).
 
-23. **Review loops converge.** gstack's review convergence policy in the /ship and /review
+23. **Review loops converge.** gstack's review convergence policy in the /gstack-ship and /review
     skills, scope knob `REVIEW_SCOPE`; record the pass count in your READY. Home: the
-    `/ship` and `/review` skills.
+    `/gstack-ship` and `/review` skills.
 
 24. **Plan before build.** If you build something, a `/autoplan` run on your brief, sized
     to the work, is your first act after the session-start check; send `CONTROLLER` the plan and its gate in plain
@@ -142,7 +149,7 @@ Homes are paths in the gstack checkout the lane checked at session start.
     re-pins under a written grant, S1 emergencies (broken install or upgrade, red main,
     a security bug) and fixes from an already-diagnosed, audited problem list. Any other
     bug fix is exempt too (`gstack-autoplan next --kind fix`, R65) and carries a repro on
-    current main or a failing test written first in the PR; a feature gets the lean run (`--kind feature`). Home: `crew/docs/captain.md` (Plan before build),
+    current main or a failing test written first in the PR; a feature gets the lean run (`--kind feature`), escalating to `--full` for high-risk areas (money, auth, secrets, security, data/migrations, merge gates), multi-area architectural rewrites, or one-way doors (the controller sets it in the brief and a lane may escalate on its own, starting a fresh `--out` directory if a lean run was already initialized). Open-ended product framing starts with an owner discussion (`/office-hours` or `/plan-ceo-review`) before writing a brief. Home: `crew/docs/captain.md` (Plan before build),
     `captain/templates/brief.md`.
 
 

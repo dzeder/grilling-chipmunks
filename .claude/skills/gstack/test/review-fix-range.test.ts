@@ -39,7 +39,7 @@ function bin(name: string, args: string[]) {
 const head = () => gitIn(repo, 'rev-parse HEAD').trim();
 const edit = (text: string) => fs.writeFileSync(path.join(repo, 'a.ts'), text);
 const commit = () => gitIn(repo, 'commit -q -am fix');
-const row = (fields: Record<string, unknown>) => JSON.stringify({ skill: 'review', via: 'ship', status: 'clean', issues_found: 0, critical: 0, informational: 0, ...fields });
+const row = (fields: Record<string, unknown>) => JSON.stringify({ skill: 'review', via: 'ship', pass: 1, review_scope: 'frozen', status: 'clean', issues_found: 0, critical: 0, informational: 0, findings: fields.issues_found ? [{ fingerprint: 'a.ts:1:size', action: 'fixed' }] : [], ...fields });
 const fixing = { status: 'issues_found', issues_found: 1, completed: true, converged: false };
 const clean = { completed: true, converged: true };
 
@@ -90,7 +90,7 @@ describe('fix-range start', () => {
     }, 'a Step 11 review followed the latest pass'],
     ['a latest pass logged without a start capture', () => {
       edit('export const a = 2;\n');
-      expect(bin('gstack-review-log', [row(fixing)]).code).toBe(0);
+      expect(bin('gstack-review-log', [row({ ...fixing, via: undefined })]).code).toBe(0);
     }, 'the latest pass has no captured start'],
     ['a pass that started from uncommitted content (a reverted dirty hunk would fall outside the range)', () => {
       edit('export const a = 1; // dirty\n');
@@ -221,7 +221,7 @@ describe('ship Step 9 instructions', () => {
 });
 
 describe('review Step 3 and Step 5.8 instructions', () => {
-  const skill = fs.readFileSync(path.join(ROOT, 'review/SKILL.md'), 'utf8');
+  const skill = fs.readFileSync(path.join(ROOT, 'review/sections/full-workflow.md'), 'utf8');
   const step3 = skill.slice(skill.indexOf('## Step 3: Get the diff'), skill.indexOf('## Step 3.4:'));
   const step58 = skill.slice(skill.indexOf('## Step 5.8: Persist Eng Review result'), skill.indexOf('### Report the final review'));
   const flat3 = step3.replace(/\s+/g, ' '), flat58 = step58.replace(/\s+/g, ' ');

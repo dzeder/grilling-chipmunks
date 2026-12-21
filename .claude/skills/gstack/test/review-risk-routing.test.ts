@@ -25,12 +25,12 @@ describe('risk classes', () => {
     expect(risk(['bin/x.sh'], { 'bin/x.sh': ['eval "$CMD"'] })).toEqual(['security']);
     expect(risk(['src/run.ts'], { 'src/run.ts': ['const m = re.exec(line);', 'const s = trustee.name;'] })).toEqual([]);
     expect(risk(['src/core/persistence/git-door.ts'])).toEqual(['data']);
-    expect(risk(['src/db/users.ts'], { 'src/db/users.ts': ['await sql`DELETE FROM users WHERE id = ${id}`;'] })).toEqual(['data']);
+    expect(risk(['src/db/users.ts'], { 'src/db/users.ts': ['await sql`DELETE FROM users WHERE id = ${id}`;'] })).toEqual(['security', 'data']);
     expect(risk(['app/models/user.rb'], { 'app/models/user.rb': ['User.where(stale: true).destroy_all'] })).toEqual(['data']);
     expect(risk(['src/list.ts'], { 'src/list.ts': ['// delete from the list when done', 'arr.splice(i, 1);'] })).toEqual([]);
     for (const line of ['db.exec("delete from users");', 'await sql`delete from sessions where id = 1`;', 'DELETE FROM users;', 'drop database app;', 'DROP SCHEMA s;',
       'await sql`DELETE FROM ${table} WHERE id = ?`;', 'DELETE FROM users u WHERE u.stale', 'DELETE FROM sessions USING users WHERE x', 'DELETE FROM users RETURNING id', 'const q = "DELETE FROM " + table;'])
-      expect(risk(['src/db.ts'], { 'src/db.ts': [line] })).toEqual(['data']);
+      expect(risk(['src/db.ts'], { 'src/db.ts': [line] })).toEqual(['security', 'data']);
     for (const line of ["const r = spawn('sh', ['-c', cmd], { timeout: 1 });", "Bun.spawn(['bash', '-lc', x]);", "fs.rmSync(t, { recursive: true, force: true });", 'rm -rf "$DIR"'])
       expect(risk(['src/run.ts'], { 'src/run.ts': [line] })).toEqual(['security']);
     expect(risk(['scripts/test-pr-profile.ts', 'lib/storyboard.ts'])).toEqual([]);
@@ -60,12 +60,11 @@ describe('UI text and SVGs stay code (R51: the docs paths are deferred to an all
 
 describe('round 2 never ships an unread gate edit', () => {
   // Value: protects=a gate-class edit after round 1 is always read again or goes to the owner (GST-3562 A: round 2's gate edit
-  //   gets the read-only full review of the final head, a gate edit after it stops); fails_when=a round-2 or fix-check gate
-  //   edit returns done; seam=nextStep
-  test('a gate edit in round 2 gets the read-only full review, one after it or in a fix-check stops for the owner; a plain below-floor fix on a light no-runtime range finishes', () => {
+  //   gets the read-only full review of the final head, a gate edit after it stops); fails_when=a round-2 gate edit
+  //   returns done; seam=nextStep
+  test('a gate edit in round 2 gets the read-only full review, one after it stops for the owner; a plain below-floor fix on a light no-runtime range finishes', () => {
     expect(nextStep({ fullPasses: 2, last: 'full', fixedBelow: true, touchedGate: true })).toMatchObject({ step: 'full', reason: expect.stringContaining('read-only final review (R51)') });
     expect(nextStep({ fullPasses: 3, last: 'full', fixedBelow: true, touchedGate: true }).step).toBe('stop');
-    expect(nextStep({ fullPasses: 1, last: 'fix-check', touchedGate: true })).toMatchObject({ step: 'stop', reason: expect.stringContaining('gate-class') });
     expect(nextStep({ fullPasses: 2, last: 'full', fixedBelow: true, rangeRuntimeLines: 0 }, 'light').step).toBe('done');
   });
 });

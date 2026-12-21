@@ -46,7 +46,7 @@ export const POLL_SECONDS = MIN_POLL_MS / 1000;
 const CALL_BUDGET_SECONDS = 90;
 const COMMENT_WINDOW_DAYS = 90;
 const TRIGGER = "@greptileai";
-export const EARLY_BODY = "/ship opened this pull request early so Greptile can review it while /ship runs its own checks. /ship will replace this title and description, and marks it ready for review unless a draft was requested.\n";
+export const EARLY_BODY = "/gstack-ship opened this pull request early so Greptile can review it while /gstack-ship runs its own checks. /gstack-ship will replace this title and description, and marks it ready for review unless a draft was requested.\n";
 
 const isGreptile = (login: unknown) => typeof login === "string" && /greptile/i.test(login);
 
@@ -126,6 +126,7 @@ const SIGNAL_TEXT: Record<Exclude<Signal, "none">, string> = {
 function detect(env: EarlyEnv): number {
   const line = (k: string, v: string) => env.out(`${k}: ${v}\n`);
   const off = (reason: string) => { line("GREPTILE_EARLY", "off"); line("GREPTILE_EARLY_REASON", reason); return 0; };
+  if (env.vars.GSTACK_SESSION_KIND === "unattended") return off("unattended session (UNATTENDED_SHIP: no push, no new PR)");
   if (readConfigKey("ship_greptile_early", env.vars) === "false") {
     off("ship_greptile_early is false");
     env.out(`Greptile early review is off for you. Turn it back on: ${config(env)} set ship_greptile_early true\n`);
@@ -149,7 +150,7 @@ function detect(env: EarlyEnv): number {
   line("GREPTILE_CONSENT", consent);
   if (consent === "declined") return off("you declined early pushes for this public repo");
   line("GREPTILE_EARLY", consent === "ask" ? "ask" : "on");
-  env.out(`Greptile: found ${SIGNAL_TEXT[signal]}. /ship will push this branch and open a draft PR now so Greptile reviews while /ship runs, then wait up to ${WAIT_CAP_SECONDS / 60} minutes for that review at Step 10. Turn this off: ${config(env)} set ship_greptile_early false\n`);
+  env.out(`Greptile: found ${SIGNAL_TEXT[signal]}. /gstack-ship will push this branch and open a draft PR now so Greptile reviews while /gstack-ship runs, then wait up to ${WAIT_CAP_SECONDS / 60} minutes for that review at Step 10. Turn this off: ${config(env)} set ship_greptile_early false\n`);
   return 0;
 }
 
@@ -182,6 +183,7 @@ function open(env: EarlyEnv, args: string[]): number {
   const confirm = flag(args, "--confirm");
   const ready = args.includes("--ready");
   if (!base || !titleFile) { env.err("usage: gstack-greptile-early open --base <branch> --title-file <file> [--ready] [--confirm <token>]\n"); return 64; }
+  if (env.vars.GSTACK_SESSION_KIND === "unattended") { env.err("gstack-greptile-early open: refused in unattended session (UNATTENDED_SHIP: no push, no new PR).\n"); return 1; }
   const root = gitRoot(env);
   if (!root) { env.err("gstack-greptile-early: not in a git repository.\n"); return 64; }
   const branch = env.run("git", ["branch", "--show-current"]).stdout.trim();

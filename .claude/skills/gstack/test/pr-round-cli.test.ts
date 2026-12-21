@@ -26,78 +26,31 @@ function repo() {
 }
 
 describe('gstack-review-plan with the PR round count', () => {
-  test('two prior full rounds plan one read-only full review of HEAD; a grant at HEAD plans a round with its fix round', () => {
+  test('two prior full rounds stop with PR_ROUND_CAP even with no local branch state; --round-grant is refused (GST-3562 part 4)', () => {
     const r = repo();
-    const ro = r.run('gstack-review-plan', ['--base', 'main', '--gate-tagged', '0', '--prior-rounds', '2', '--prior-full', '2', '--pr', '5']);
-    expect(ro.status).toBe(0);
-    expect(ro.stdout).toMatch(/REVIEW_PLAN: class=\S+ pass=1 pr_rounds=2 next=full /);
-    expect(ro.stdout).toContain('read-only final review (R51)');
-    expect(ro.stdout).not.toContain('for the owner');
-    const granted = r.run('gstack-approvals', ['round-grant', '--pr', '5', '--head', r.head, '--kind', 'extra-round', '--reason', 'the design changed after round 2', '--by', 'captain:test']);
-    expect(granted.status).toBe(0);
-    const id = /APPROVAL_RECORDED: (a-[0-9a-f]{12})/.exec(granted.stdout)?.[1];
-    expect(id).toBeDefined();
-    const full = r.run('gstack-review-plan', ['--base', 'main', '--gate-tagged', '0', '--prior-rounds', '2', '--prior-full', '2', '--pr', '5', '--round-grant', id!]);
-    expect(full.stdout).toContain('next=full');
-    expect(full.stdout).toContain('round 3 of 3');
-    expect(r.run('gstack-review-plan', ['--base', 'main', '--gate-tagged', '0', '--prior-rounds', '2', '--prior-full', '2', '--pr', '6', '--round-grant', id!]).status).toBe(3);
+    const stop = r.run('gstack-review-plan', ['--base', 'main', '--gate-tagged', '0', '--prior-rounds', '2', '--prior-full', '2', '--pr', '5']);
+    expect(stop.status).toBe(0);
+    expect(stop.stdout).toMatch(/REVIEW_PLAN: class=\S+ pass=0 pr_rounds=2 next=stop /);
+    expect(stop.stdout).toMatch(/^NEXT: stop \(PR_ROUND_CAP:/m);
+    expect(stop.stdout).not.toMatch(/^DISPATCH: /m);
+    expect(r.run('gstack-review-plan', ['--base', 'main', '--gate-tagged', '0', '--prior-rounds', '2', '--prior-full', '2', '--pr', '5', '--round-grant', 'a-0123456789ab']).status).toBe(2);
     expect(r.run('gstack-review-plan', ['--base', 'main', '--gate-tagged', '0', '--prior-full', 'x']).status).toBe(2);
   });
 
-  test('a grant still plans after the fix round commits on top of its head, and never for a head off the branch', () => {
-    const r = repo();
-    const id = /APPROVAL_RECORDED: (a-[0-9a-f]{12})/.exec(r.run('gstack-approvals', ['round-grant', '--pr', '5', '--head', r.head, '--kind', 'extra-round', '--reason', 'the design changed after round 2', '--by', 'captain:test']).stdout)?.[1];
-    expect(id).toBeDefined();
-    const git = (...a: string[]) => spawnSync('git', a, { cwd: r.dir, encoding: 'utf8', timeout: 10_000 });
-    fs.writeFileSync(path.join(r.dir, 'src', 'a.ts'), 'export const a = 2;\n'); git('commit', '-qam', 'fix');
-    const decide = r.run('gstack-review-plan', ['--base', 'main', '--gate-tagged', '0', '--prior-rounds', '2', '--prior-full', '2', '--pr', '5', '--round-grant', id!, '--pass', '2', '--last', 'full', '--fixed-below', '--range-base', r.head]);
-    expect(decide.status).toBe(0);
-    git('checkout', '-q', 'main'); git('checkout', '-qb', 'other'); fs.writeFileSync(path.join(r.dir, 'b.ts'), 'export const b = 1;\n'); git('add', '.'); git('commit', '-qm', 'other');
-    expect(r.run('gstack-review-plan', ['--base', 'main', '--gate-tagged', '0', '--prior-rounds', '2', '--prior-full', '2', '--pr', '5', '--round-grant', id!]).status).toBe(3);
-  });
 });
 
-describe('gstack-approvals round-grant', () => {
-  test('gstack cannot grant itself a round, and add refuses the scope', () => {
+describe('round grants are gone (GST-3562 part 4)', () => {
+  test('round-grant is refused for every caller, and add refuses the scope', () => {
     const r = repo();
     expect(r.run('gstack-approvals', ['round-grant', '--pr', '5', '--head', r.head, '--kind', 'extra-round', '--reason', 'x', '--by', 'gstack']).status).toBe(2);
     expect(r.run('gstack-approvals', ['round-grant', '--pr', '5', '--head', r.head, '--kind', 'more', '--reason', 'x', '--by', 'lane']).status).toBe(2);
     expect(r.run('gstack-approvals', ['add', '--ask', 'a', '--words', 'w', '--by', 'b', '--scope', `review_round_grant ${r.head} pr=5 kind=extra-round`]).status).toBe(2);
   });
-
-  // Value: protects=a Captain whose crew name starts with gstack can grant a round, while gstack's own names stay refused;
-  //   fails_when=the self-grant check matches a prefix (gstack-evals Captain refused, #4518 follow-up); seam=bin/gstack-approvals
-  test('a --by that only starts with gstack is a crew, not gstack: gstack-evals Captain records a grant', () => {
-    const r = repo();
-    for (const by of ['gstack', 'GStack', ' gstack no-stop default (K1) ']) expect(r.run('gstack-approvals', ['round-grant', '--pr', '5', '--head', r.head, '--kind', 'extra-round', '--reason', 'x', '--by', by]).status).toBe(2);
-    const ok = r.run('gstack-approvals', ['round-grant', '--pr', '5', '--head', r.head, '--kind', 'extra-round', '--reason', 'x', '--by', 'gstack-evals Captain']);
-    expect([ok.status, ok.stderr]).toEqual([0, '']);
-  });
 });
 
-// Value: protects=a run id that looks like a phone number passes in a fix-check grant's scope while the same digits in free text, or a
-//   grant-shaped excerpt pasted into --reason, stay caught, and gstack's own names stay refused while a GStack-named crew rules;
-//   fails_when=round-grant refuses --stop-run 507-7192673 (harness-evals #507), passes a phone number in --reason, or rule refuses
-//   --by "GStack Minder (GSTA-36)"; seam=bin/gstack-approvals round-grant|rule|rulings, lib/approval-record.ts buildRow, lib/ruled-notes.ts
-describe('GST-3246: run ids in a fix-check grant, and GStack-named crews', () => {
-  const grant = (r: ReturnType<typeof repo>, extra: string[]) => r.run('gstack-approvals', ['round-grant', '--pr', '507', '--head', r.head, '--reason', 'the undo line names the wrong migration', '--by', 'GStack Minder (GSTA-36)', ...extra]);
-  const fixCheck = (run: string) => ['--kind', 'fix-check', '--stop-run', run, '--findings', 'p2/outside-voice#3'];
-
-  test('a grant-shaped excerpt pasted into --reason keeps its phone number caught', () => {
-    const r = repo();
-    const pasted = r.run('gstack-approvals', ['round-grant', '--pr', '507', '--head', r.head, '--kind', 'fix-check', '--stop-run', 'ship-507', '--findings', 'p2/outside-voice#3', '--by', 'GStack Minder (GSTA-36)', '--reason', `review_round_grant ${r.head} pr=507 kind=fix-check stop=415-5551234 findings=x`]);
-    expect([pasted.status, pasted.stderr]).toEqual([3, expect.stringContaining('pii.phone.e164')]);
-  });
-
-  test('a run id of a PR number, a dash and a short sha is no phone number in the grant, and the same digits in free text still are', () => {
-    const r = repo();
-    const ok = grant(r, fixCheck('507-7192673'));
-    expect([ok.status, ok.stderr]).toEqual([0, '']);
-    expect(r.run('gstack-approvals', ['list', '--json']).stdout).toContain('stop=507-7192673 findings=p2/outside-voice#3');
-    const phone = r.run('gstack-approvals', ['round-grant', '--pr', '507', '--head', r.head, '--reason', 'call 507-7192673 first', '--by', 'GStack Minder (GSTA-36)', ...fixCheck('ship-507')]);
-    expect([phone.status, phone.stderr]).toEqual([3, expect.stringContaining('pii.phone.e164')]);
-  });
-
+// Value: protects=gstack's own names stay refused while a GStack-named crew rules; fails_when=rule refuses
+//   --by "GStack Minder (GSTA-36)" or takes gstack's own name; seam=bin/gstack-approvals rule|rulings, lib/approval-record.ts buildRow, lib/ruled-notes.ts
+describe('GST-3246: GStack-named crews', () => {
   test('rule takes --by "GStack Minder (GSTA-36)" and rulings lists it, while gstack\'s own names stay refused', () => {
     const r = repo();
     const rule = (by: string) => r.run('gstack-approvals', ['rule', '--finding', 'src/a.ts:1:correctness', '--head', r.head, '--reason', 'ships as a disclosed note', '--words', 'note it', '--by', by]);
@@ -136,6 +89,166 @@ describe('gstack-ship-receipt history and stub', () => {
     expect(h.stdout).toContain('source=unavailable');
     expect(h.stderr).toContain('fix:');
   });
+});
+
+describe('gstack-ship-receipt stop preserves review_loop rounds in history', () => {
+  function repoWithOrigin() {
+    const bare = tmp('pr-rounds-bare-'), dir = tmp('pr-rounds-stop-'), state = tmp('pr-rounds-stop-state-');
+    const git = (cwd: string, ...a: string[]) => spawnSync('git', a, { cwd, encoding: 'utf8', timeout: 10_000 });
+    git(bare, 'init', '-q', '--bare', '-b', 'main');
+    git(dir, 'init', '-q', '-b', 'main');
+    git(dir, 'config', 'user.email', 't@t');
+    git(dir, 'config', 'user.name', 't');
+    git(dir, 'config', 'commit.gpgsign', 'false');
+    git(dir, 'remote', 'add', 'origin', bare);
+    fs.writeFileSync(path.join(dir, 'README.md'), '# x\n');
+    git(dir, 'add', '.');
+    git(dir, 'commit', '-qm', 'base');
+    git(dir, 'push', '-q', '-u', 'origin', 'main');
+    git(dir, 'checkout', '-qb', 'feat');
+    fs.mkdirSync(path.join(dir, 'src'));
+    fs.writeFileSync(path.join(dir, 'src', 'a.ts'), 'export const a = 1;\n');
+    git(dir, 'add', '.');
+    git(dir, 'commit', '-qm', 'feat: initial');
+    const env = { ...process.env, GSTACK_STATE_ROOT: state, GSTACK_APPROVALS_MIRROR: '0', GSTACK_CAPY: '' };
+    const run = (bin: string, args: string[], extraEnv: Record<string, string> = {}) =>
+      spawnSync(BIN(bin), args, { cwd: dir, encoding: 'utf8', timeout: 60_000, env: { ...env, ...extraEnv } });
+    const commitFile = (rel: string, content: string, msg: string) => {
+      fs.writeFileSync(path.join(dir, rel), content);
+      git(dir, 'add', '.');
+      git(dir, 'commit', '-qm', msg);
+      return git(dir, 'rev-parse', 'HEAD').stdout.trim();
+    };
+    const logRow = (skill: string, row: Record<string, unknown>) => {
+      const start = run('gstack-review-log', ['--start', skill]);
+      expect(start.status, start.stderr).toBe(0);
+      const finished = run('gstack-review-log', [JSON.stringify({ skill, timestamp: new Date().toISOString(), via: 'ship', completed: true, converged: false, status: 'issues_found', issues_found: 1, critical: 1, informational: 0, ...row }), '--finish', start.stdout.trim()]);
+      expect(finished.status, finished.stderr).toBe(0);
+    };
+    return { dir, state, run, commitFile, logRow, head: () => git(dir, 'rev-parse', 'HEAD').stdout.trim() };
+  }
+
+  // Value: protects=stop without prior stub preserves exact rounds/full and routes to read-only;
+  //   fails_when=gstack-ship-receipt stop drops review_loop counts so history resets to rounds=0 / first; seam=bin/gstack-ship-receipt stop|history
+  test('stop without prior stub preserves 2 fix rounds + 1 read-only pass and yields PR_REVIEW_ROUTE: read-only', () => {
+    const r = repoWithOrigin();
+    const since = new Date(Date.now() - 60_000).toISOString();
+    r.logRow('review', { pass: 1, review_scope: 'frozen', findings: [{ fingerprint: 'src/a.ts:1:correctness', severity: 'CRITICAL', action: 'fixed', blocking: true }] });
+    r.commitFile('src/a.ts', 'export const a = 2;\n', 'fix: round 1');
+    r.logRow('review', { pass: 2, review_scope: 'frozen', findings: [{ fingerprint: 'src/a.ts:1:correctness', severity: 'CRITICAL', action: 'fixed', blocking: true }] });
+    r.commitFile('src/a.ts', 'export const a = 3;\n', 'fix: round 2');
+    r.logRow('review', { pass: 3, review_scope: 'frozen', findings: [{ fingerprint: 'src/a.ts:1:correctness', severity: 'CRITICAL', action: 'open', blocking: true }] });
+
+    const body = path.join(r.dir, 'body.md');
+    fs.writeFileSync(body, '## Summary\n\nChange.\n');
+    const stopped = r.run('gstack-ship-receipt', ['stop', '--body', body, '--run', 'run-stop-only', '--since', since]);
+    expect(stopped.status, stopped.stderr).toBe(0);
+    expect(stopped.stdout).toContain('STOP_RECORD: run=run-stop-only head=' + r.head());
+
+    const hist = r.run('gstack-ship-receipt', ['history', '--body', body, '--pr', '195']);
+    expect(hist.status, hist.stderr).toBe(0);
+    expect(hist.stdout).toMatch(/^PR_REVIEW_HISTORY: pr=#195 rounds=3 cap=2 full=3 scoped=0 fix_checks=0 rechecks=0 runs=0 stubs=1 /m);
+    expect(hist.stdout).toContain('PR_REVIEW_FLAGS: --prior-rounds 3 --prior-full 3\n');
+    expect(hist.stdout).toMatch(/^PR_REVIEW_ROUTE: read-only \(/m);
+  }, 120_000);
+
+  // Value: protects=stub + stop on the same run never double-counts rounds;
+  //   fails_when=both the started stub and the stop marker add their review_loop counts; seam=bin/gstack-ship-receipt stub|stop|history
+  test('stub + stop on the same run does not double-count', () => {
+    const r = repoWithOrigin();
+    const since = new Date(Date.now() - 60_000).toISOString();
+    const body = path.join(r.dir, 'body.md');
+    fs.writeFileSync(body, '## Summary\n\nChange.\n');
+
+    r.logRow('review', { pass: 1, review_scope: 'frozen', findings: [{ fingerprint: 'src/a.ts:1:correctness', severity: 'CRITICAL', action: 'fixed', blocking: true }] });
+    const stub1 = r.run('gstack-ship-receipt', ['stub', '--body', body, '--run', 'run-both', '--review-loop', JSON.stringify({ passes: 1, blocking_found: 1, deferred: 0, rounds: 1 })]);
+    expect(stub1.status, stub1.stderr).toBe(0);
+
+    r.commitFile('src/a.ts', 'export const a = 2;\n', 'fix: round 1');
+    r.logRow('review', { pass: 2, review_scope: 'frozen', findings: [{ fingerprint: 'src/a.ts:1:correctness', severity: 'CRITICAL', action: 'open', blocking: true }] });
+    const stub2 = r.run('gstack-ship-receipt', ['stub', '--body', body, '--run', 'run-both', '--review-loop', JSON.stringify({ passes: 2, blocking_found: 2, deferred: 0, rounds: 2 })]);
+    expect(stub2.status, stub2.stderr).toBe(0);
+
+    const stopped = r.run('gstack-ship-receipt', ['stop', '--body', body, '--run', 'run-both', '--since', since]);
+    expect(stopped.status, stopped.stderr).toBe(0);
+
+    const hist = r.run('gstack-ship-receipt', ['history', '--body', body, '--pr', '196']);
+    expect(hist.status, hist.stderr).toBe(0);
+    expect(hist.stdout).toMatch(/^PR_REVIEW_HISTORY: pr=#196 rounds=2 cap=2 full=2 scoped=0 fix_checks=0 rechecks=0 runs=0 stubs=1 /m);
+    expect(hist.stdout).toContain('PR_REVIEW_FLAGS: --prior-rounds 2 --prior-full 2\n');
+    expect(hist.stdout).toMatch(/^PR_REVIEW_ROUTE: read-only \(/m);
+  }, 120_000);
+
+  // Value: protects=0-round pre-review stop stays at 0 rounds and first route;
+  //   fails_when=a pre-review stop on a non-review reader inflates rounds or stubs; seam=bin/gstack-ship-receipt stop|history
+  test('stop on a 0-round pre-review stop stays at 0 rounds and PR_REVIEW_ROUTE: first', () => {
+    const r = repoWithOrigin();
+    const since = new Date(Date.now() - 60_000).toISOString();
+    r.logRow('adversarial-review', { findings: [{ fingerprint: 'src/a.ts:1:adversarial', severity: 'CRITICAL', action: 'open', blocking: true }] });
+
+    const body = path.join(r.dir, 'body.md');
+    fs.writeFileSync(body, '## Summary\n\nChange.\n');
+    const stopped = r.run('gstack-ship-receipt', ['stop', '--body', body, '--run', 'run-pre-review', '--since', since]);
+    expect(stopped.status, stopped.stderr).toBe(0);
+
+    const hist = r.run('gstack-ship-receipt', ['history', '--body', body, '--pr', '197']);
+    expect(hist.status, hist.stderr).toBe(0);
+    expect(hist.stdout).toMatch(/^PR_REVIEW_HISTORY: pr=#197 rounds=0 cap=2 full=0 scoped=0 fix_checks=0 rechecks=0 runs=0 stubs=0 /m);
+    expect(hist.stdout).toContain('PR_REVIEW_FLAGS: --prior-rounds 0 --prior-full 0\n');
+    expect(hist.stdout).toMatch(/^PR_REVIEW_ROUTE: first \(/m);
+  }, 120_000);
+
+  // Value: protects=a subsequent new --run write preserves earlier stopped rounds across both in-place and fresh body files;
+  //   fails_when=write drops the prior stop entry or resets prior rounds; seam=bin/gstack-ship-receipt stop|write|history
+  test('subsequent new --run write preserves the stopped run rounds cleanly', () => {
+    const r = repoWithOrigin();
+    const since = new Date(Date.now() - 60_000).toISOString();
+    r.logRow('review', { pass: 1, review_scope: 'frozen', findings: [{ fingerprint: 'src/a.ts:1:correctness', severity: 'CRITICAL', action: 'fixed', blocking: true }] });
+    r.commitFile('src/a.ts', 'export const a = 2;\n', 'fix: round 1');
+    r.logRow('review', { pass: 2, review_scope: 'frozen', findings: [{ fingerprint: 'src/a.ts:1:correctness', severity: 'CRITICAL', action: 'open', blocking: true }] });
+
+    const body = path.join(r.dir, 'body.md');
+    fs.writeFileSync(body, '## Summary\n\nInitial change.\n');
+    const stopped = r.run('gstack-ship-receipt', ['stop', '--body', body, '--run', 'run-first', '--since', since]);
+    expect(stopped.status, stopped.stderr).toBe(0);
+
+    // Move to a new commit, log its clean re-review, and write a receipt under a new --run id against a fresh body with live PR body via gh stub.
+    r.commitFile('src/a.ts', 'export const a = 3;\n', 'fix: after stop');
+    r.logRow('review', { pass: 3, review_scope: 'frozen', status: 'clean', converged: true, issues_found: 0, critical: 0, findings: [] });
+    const ghStubDir = tmp('pr-rounds-gh-');
+    const liveJson = path.join(ghStubDir, 'live.json');
+    fs.writeFileSync(liveJson, JSON.stringify({ body: fs.readFileSync(body, 'utf8') }));
+    fs.writeFileSync(path.join(ghStubDir, 'gh'), '#!/bin/sh\nif [ "$1" = pr ] && [ "$2" = view ]; then cat ' + JSON.stringify(liveJson) + '; exit 0; fi\nexit 0\n', { mode: 0o755 });
+
+    const freshBody = path.join(r.dir, 'fresh-body.md');
+    fs.writeFileSync(freshBody, '## Summary\n\nFollow-up change.\n');
+    const written = r.run(
+      'gstack-ship-receipt',
+      ['write', '--pr', '198', '--base', 'main', '--version', '1.0.0', '--session-kind', 'unattended', '--run', 'run-second', '--review-loop', JSON.stringify({ passes: 1, blocking_found: 0, deferred: 0, rounds: 1 }), '--body', freshBody],
+      { PATH: ghStubDir + path.delimiter + (process.env.PATH ?? '') },
+    );
+    expect(written.status, written.stderr).toBe(0);
+
+    const hist = r.run('gstack-ship-receipt', ['history', '--body', freshBody, '--pr', '198']);
+    expect(hist.status, hist.stderr).toBe(0);
+    expect(hist.stdout).toMatch(/^PR_REVIEW_HISTORY: pr=#198 rounds=3 cap=2 full=3 scoped=0 fix_checks=0 rechecks=0 runs=1 stubs=1 /m);
+    expect(hist.stdout).toContain('PR_REVIEW_FLAGS: --prior-rounds 3 --prior-full 3\n');
+    expect(hist.stdout).toMatch(/^PR_REVIEW_ROUTE: read-only \(/m);
+  }, 120_000);
+
+  // Value: protects=cmdStop refuses malformed --since values instead of dropping the lower bound and attributing earlier runs' rounds;
+  //   fails_when=cmdStop accepts an unparseable --since string; seam=bin/gstack-ship-receipt
+  test('stop rejects an invalid --since timestamp without modifying the PR body', () => {
+    const r = repo();
+    const body = path.join(r.dir, 'body.md');
+    fs.writeFileSync(body, '## Summary\n\nInitial change.\n');
+    for (const badSince of ['not-a-date', '2026-12-13T10:00:00']) {
+      const bad = r.run('gstack-ship-receipt', ['stop', '--body', body, '--run', 'run-bad-since', '--since', badSince]);
+      expect(bad.status, badSince).toBe(2);
+      expect(bad.stderr, badSince).toContain('--since must be a valid ISO-8601 timestamp');
+    }
+    expect(fs.readFileSync(body, 'utf8')).toBe('## Summary\n\nInitial change.\n');
+  }, 60_000);
 });
 
 describe('a scoped re-check is advice only (G1)', () => {

@@ -35,7 +35,12 @@ _dc_host_rows=""   # cached _gstack_status_rows
 _dc_has() { case " $1 " in *" $2 "*) return 0 ;; *) return 1 ;; esac; }
 
 # _dc_url CODE — the (CODE; docs anchor) suffix for a FAIL row.
-_dc_url() { printf '(%s; %s#%s)' "$1" "$DOCS" "$(gstack_result_anchor "$1")"; }
+_dc_url() {
+  local _doc _base
+  _doc=$(gstack_result_doc "$1" 2>/dev/null || echo "docs/troubleshooting.md")
+  _base="${DOCS%/docs/troubleshooting.md}"
+  printf '(%s; %s/%s#%s)' "$1" "$_base" "$_doc" "$(gstack_result_anchor "$1")"
+}
 
 # _dc_row STATUS ID DETAIL [FIX] [CODE] — record and (in text mode) print one
 # row. WARN never fails the run: its FIX is printed as given, so a row whose
@@ -119,17 +124,33 @@ ROWS
 _dc_check_host() {
   local id="$1" fix="cd $SRC && ./setup --host $1"
   [ "$1" = claude ] && fix="$fix --no-prefix"
-  [ "$1" = codex ] && fix="$fix --model <model id, e.g. gpt-6-astra>"
+  [ "$1" = codex ] && fix="$fix --model <model id, e.g. gpt-6.3-astra>"
   _dc_host_status "$id"
   case "$_dc_hs_result" in
-    current) _dc_row PASS "$id" "$_dc_hs_scope current ($_dc_hs_ver) at $_dc_hs_dest" ;;
+    current)
+      if [ -n "$CHECK_FOR" ] && [ "$CHECK_FOR" != "review-voice" ] && [ "$CHECK_FOR" != "none" ]; then
+        _dc_skip_skill=0
+        case "$id:$CHECK_FOR" in
+          codex:codex|claude:claude-code|codex:connect-chrome) _dc_skip_skill=1 ;;
+        esac
+        _dc_inc="$CHECK_FOR"
+        [ "$CHECK_FOR" = "connect-chrome" ] && _dc_inc="open-gstack-browser"
+        if [ "$_dc_skip_skill" -eq 0 ] \
+          && [ ! -f "$_dc_hs_dest/$CHECK_FOR/SKILL.md" ] && [ ! -f "$_dc_hs_dest/gstack-$CHECK_FOR/SKILL.md" ] \
+          && [ ! -f "$_dc_hs_dest/$_dc_inc/SKILL.md" ] && [ ! -f "$_dc_hs_dest/gstack-$_dc_inc/SKILL.md" ] \
+          && { [ "$CHECK_FOR" != "claude-code" ] || [ ! -f "$_dc_hs_dest/gstack-claude/SKILL.md" ]; }; then
+          _dc_fail_or_skip "$id" "$(gstack_doctor_component_title "$id") missing skill '$CHECK_FOR' at $_dc_hs_dest (not enabled in current skill_packs)" "$fix --include $_dc_inc (or --pack full)" COMPONENT_MISSING "not needed; skill '$CHECK_FOR' not installed"
+          return
+        fi
+      fi
+      _dc_row PASS "$id" "$_dc_hs_scope current ($_dc_hs_ver) at $_dc_hs_dest" ;;
     none) _dc_fail_or_skip "$id" "$(gstack_doctor_component_title "$id") not installed from $ROOT" "$fix" COMPONENT_MISSING "not needed; $(gstack_doctor_component_title "$id") not installed" ;;
     *) _dc_fail_or_skip "$id" "$(gstack_doctor_component_title "$id") $_dc_hs_result at $_dc_hs_dest${_dc_hs_note:+ ($_dc_hs_note)}" "$fix" COMPONENT_MISSING "not needed; $(gstack_doctor_component_title "$id") $_dc_hs_result" ;;
   esac
 }
 
 _dc_check_patch() {
-  local file="" model fix="cd $SRC && ./setup --host codex --model <model id, e.g. gpt-6-astra>"
+  local file="" model fix="cd $SRC && ./setup --host codex --model <model id, e.g. gpt-6.3-astra>"
   _dc_host_status codex
   if [ "$_dc_hs_result" = none ]; then
     _dc_fail_or_skip patch "Codex skills are not installed, so the Codex render carries no behavioral patch" "$fix" COMPONENT_MISSING "not needed; Codex skills not installed"
@@ -145,8 +166,18 @@ _dc_check_patch() {
     model=$(grep -F 'Model-Specific Behavioral Patch (' "$f" 2>/dev/null | sed 's/.*Model-Specific Behavioral Patch (\([^)]*\)).*/\1/' | clamp 'A-Za-z0-9._:/-' 60)
     [ -n "$model" ] && { file="$f"; break; }
   done
+  _dc_preamble="${file%/SKILL.md}/sections/preamble.md"
+  _dc_codex_cfg="${CODEX_HOME:-$HOME/.codex}/config.toml"
+  _dc_has_codex_pin=0
+  if [ -n "${GSTACK_CODEX_MODEL:-}" ]; then
+    _dc_has_codex_pin=1
+  elif [ -f "$_dc_codex_cfg" ] && awk '/^[[:space:]]*\[/{exit} /^[[:space:]]*model[[:space:]]*=/{found=1; exit} END{exit !found}' "$_dc_codex_cfg" 2>/dev/null; then
+    _dc_has_codex_pin=1
+  fi
   if [ -n "$model" ]; then
     _dc_row PASS patch "$model (${file#"$_dc_hs_dest"/})"
+  elif [ "$_dc_has_codex_pin" -eq 0 ] && [ -f "$_dc_preamble" ] && grep -Fq 'references/preamble-full.md' "$_dc_preamble" 2>/dev/null; then
+    _dc_row PASS patch "lean default (${_dc_preamble#"$_dc_hs_dest"/})"
   else
     _dc_fail_or_skip patch "no 'Model-Specific Behavioral Patch' heading in $file (rendered without --model)" "$fix" COMPONENT_MISSING "not needed; no model patch in the Codex render"
   fi
@@ -208,19 +239,42 @@ _dc_check_browse_bundle() {
 # _dc_check_browser — Chromium launch plus a setContent smoke render, through
 # node when present (Bun cannot launch Chromium on Windows) else bun. Only when
 # required: a planning machine never pays for the launch.
+_dc_mask_home() {
+  local s="${1:-}" tilde="~" h=""
+  if [ -n "${HOME:-}" ] && [ "$HOME" != "/" ]; then
+    s="${s//"$HOME"/$tilde}"
+    if command -v cygpath >/dev/null 2>&1; then
+      h=$(cygpath -m "$HOME" 2>/dev/null || true); [ -n "$h" ] && [ "$h" != "/" ] && s="${s//"$h"/$tilde}"
+      h=$(cygpath -w "$HOME" 2>/dev/null || true); [ -n "$h" ] && s="${s//"$h"/$tilde}"
+    fi
+    h="${HOME//\\//}"; [ "$h" != "$HOME" ] && [ "$h" != "/" ] && s="${s//"$h"/$tilde}"
+    h="${HOME//\//\\}"; [ "$h" != "$HOME" ] && s="${s//"$h"/$tilde}"
+  fi
+  printf '%s' "$s"
+}
 _dc_check_browser() {
-  local out rc engine fix="$ROOT/bin/gstack-browser-ensure" script
+  local out rc engine fix script tcmd=""
+  fix=$(_dc_mask_home "$ROOT/bin/gstack-browser-ensure")
   if ! _dc_has "$_dc_required" browser; then
     _dc_row SKIP browser "$GSTACK_BROWSER_LAZY_REASON"
     return
   fi
-  script='(async () => { const { chromium } = require(process.cwd() + "/node_modules/playwright"); const b = await chromium.launch({ timeout: 30000 }); try { const p = await b.newPage(); await p.setContent("<title>gstack smoke test</title><h1>Ready</h1>", { timeout: 10000 }); if (await p.title() !== "gstack smoke test") throw new Error("smoke render returned the wrong title"); console.log("RENDER_OK " + b.version()); } finally { await b.close(); } })().then(() => process.exit(0), e => { console.error(String(e && e.message || e).split("\\n")[0]); process.exit(1); });'
+  if command -v timeout >/dev/null 2>&1; then
+    if timeout -k 5 1 true >/dev/null 2>&1; then tcmd="timeout -k 5 90"
+    elif timeout 1 true >/dev/null 2>&1; then tcmd="timeout 90"; fi
+  elif command -v gtimeout >/dev/null 2>&1; then
+    if gtimeout -k 5 1 true >/dev/null 2>&1; then tcmd="gtimeout -k 5 90"
+    elif gtimeout 1 true >/dev/null 2>&1; then tcmd="gtimeout 90"; fi
+  fi
+  script='process.exitCode = 1; const fs = require("fs"); let b; let timedOut = false; const abortTimeout = () => { timedOut = true; console.error("browser readiness probe timed out after 90s"); try { const p = b && typeof b.process === "function" && b.process(); if (p) p.kill("SIGKILL"); } catch {} process.exit(124); }; const probeMs = Number(process.env.GSTACK_BROWSER_PROBE_TIMEOUT_MS) > 0 ? Number(process.env.GSTACK_BROWSER_PROBE_TIMEOUT_MS) : 90000; const wd = setTimeout(abortTimeout, probeMs); process.on("SIGTERM", abortTimeout); (async () => { const isRoot = typeof process.getuid === "function" && process.getuid() === 0; const chromiumSandbox = process.platform !== "win32" && process.env.GSTACK_CHROMIUM_NO_SANDBOX !== "1" && !process.env.CI && !process.env.CONTAINER && !isRoot && !fs.existsSync("/.dockerenv"); const launchOpts = { timeout: 30000, chromiumSandbox, handleSIGTERM: false, ...(process.env.GSTACK_CHROMIUM_PATH ? { executablePath: process.env.GSTACK_CHROMIUM_PATH } : {}) }; const { chromium } = require(process.cwd() + "/node_modules/playwright"); b = await chromium.launch(launchOpts); let ver = ""; try { const p = await b.newPage(); await p.setContent("<title>gstack smoke test</title><h1>Ready</h1>", { timeout: 10000 }); if (await p.title() !== "gstack smoke test") throw new Error("smoke render returned the wrong title"); ver = b.version(); } catch (navErr) { try { await b.close(); } catch {} throw navErr; } await b.close(); clearTimeout(wd); if (!timedOut) console.log("RENDER_OK " + ver); })().then(() => { clearTimeout(wd); process.exit(0); }, e => { clearTimeout(wd); const raw = String(e && e.message || e); const lines = raw.split("\n").map(l => l.trim()).filter(Boolean); let diag = lines.find(l => /error while loading shared libraries|Error loading shared library|cannot open shared object|Host system is missing dependencies|No usable sandbox|Chromium sandboxing failed|Missing shared library/i.test(l)) || lines.find(l => /ENOEXEC|ENOENT|Timeout|Error:/i.test(l)) || lines.find(l => /[A-Za-z0-9]/.test(l)) || raw.slice(0, 200); const h = process.env.HOME; if (h && h !== "/") { diag = diag.split(h).join("~"); const hs = h.replace(/\\/g, "/"); if (hs !== h) diag = diag.split(hs).join("~"); } console.error(diag); process.exit(1); });'
   if command -v node >/dev/null 2>&1; then
     engine=node
-    out=$(cd "$ROOT" && { command -v timeout >/dev/null 2>&1 && timeout 90 node -e "$script" </dev/null 2>&1 || node -e "$script" </dev/null 2>&1; }); rc=$?
+    if [ -n "$tcmd" ]; then out=$(cd "$ROOT" && $tcmd node -e "$script" </dev/null 2>&1); rc=$?
+    else out=$(cd "$ROOT" && node -e "$script" </dev/null 2>&1); rc=$?; fi
   elif command -v bun >/dev/null 2>&1; then
     engine=bun
-    out=$(cd "$ROOT" && bun --no-env-file --config="${GSTACK_BUN_CONFIG:-/dev/null}" -e "$script" </dev/null 2>&1); rc=$?
+    if [ -n "$tcmd" ]; then out=$(cd "$ROOT" && $tcmd bun --no-env-file --config="${GSTACK_BUN_CONFIG:-/dev/null}" -e "$script" </dev/null 2>&1); rc=$?
+    else out=$(cd "$ROOT" && bun --no-env-file --config="${GSTACK_BUN_CONFIG:-/dev/null}" -e "$script" </dev/null 2>&1); rc=$?; fi
   else
     _dc_row FAIL browser "neither node nor bun is on PATH to launch Chromium" "install Node.js (https://nodejs.org) or Bun, then $fix" BROWSER_UNAVAILABLE
     return
@@ -228,18 +282,9 @@ _dc_check_browser() {
   if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q '^RENDER_OK'; then
     _dc_row PASS browser "Chromium $(printf '%s\n' "$out" | sed -n 's/^RENDER_OK //p' | clamp '0-9.' 20) launched and rendered ($engine)"
   else
+    out=$(_dc_mask_home "$out")
     _dc_row FAIL browser "Chromium did not launch and render via $engine (exit $rc: $(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | clamp ' -~' 160))" "$fix" BROWSER_UNAVAILABLE
   fi
-}
-
-_dc_check_cso() {
-  local file="$SRC/bin/.gstack-cso-build-result" reason=""
-  if [ -x "$SRC/bin/gstack-cso-launcher$EXE" ] && [ -x "$SRC/bin/gstack-cso-core$EXE" ]; then
-    _dc_row PASS cso "native helper built"
-    return
-  fi
-  [ -f "$file" ] && reason=$(sed -n 's/^reason=//p' "$file" 2>/dev/null | clamp ' -~' 100)
-  _dc_fail_or_skip cso "native helper not built${reason:+ ($reason)}" "cd $SRC && ./setup (it names any missing build prerequisite)" COMPONENT_MISSING "optional; toolchain absent or helper not built${reason:+: $reason}"
 }
 
 # _dc_check_helpers — the read-only helpers `--for review-voice` certifies
@@ -673,7 +718,6 @@ gstack_doctor_check() {
       codex-cli) _dc_check_codex_cli ;;
       browse-bundle) _dc_check_browse_bundle ;;
       browser) _dc_check_browser ;;
-      cso) _dc_check_cso ;;
       helpers) _dc_check_helpers ;;
       runtime) _dc_check_runtime ;;
       pins) _dc_check_pins ;;
