@@ -152,7 +152,55 @@ export function dispatchEventRewriter(artifacts: string, substituted: (phase: Di
   };
 }
 
-export interface DispatchRelay { url: string; substituted: DispatchPhase[]; stop(): void }
+/**
+ * GST-3441: the actor's wait for the CEO reviewer's completion notice is the relay's job, not the model's. A request whose
+ * history holds the actor's CEO-token Agent call, that call's "Async agent launched" result and no notice for that agent
+ * is the actor about to act before the event step 5 waits on (Haiku 5.5 read the close packet there, 8 of 8 release
+ * gate attempts, GSTA-766). The relay answers it with an end_turn message itself, so the notice starts the next turn at any
+ * model speed. Claude Code journals the notice as a task-notification, but the Messages API request carries it as
+ * `<agent-message from="<agentId>">` (seen on 2.1.326, run gsta796-guard-3); either form releases the wait. Every other
+ * request, the reviewer's own included, goes upstream.
+ */
+export function waitingForNotice(request: any): boolean {
+  const messages: any[] = Array.isArray(request?.messages) ? request.messages : [];
+  const blocks = (m: any): any[] => (Array.isArray(m?.content) ? m.content : typeof m?.content === 'string' ? [{ type: 'text', text: m.content }] : []);
+  const text = (b: any): string => (typeof b?.content === 'string' ? b.content : Array.isArray(b?.content) ? b.content.map((c: any) => text(c)).join('') : typeof b?.text === 'string' ? b.text : '');
+  const call = messages.filter(m => m?.role === 'assistant').flatMap(blocks).find(b => b?.type === 'tool_use' && b.name === 'Agent' && b.input?.prompt === dispatchToken('ceo'));
+  if (!call) return false;
+  const user = messages.filter(m => m?.role === 'user').flatMap(blocks);
+  const launched = user.find(b => b?.type === 'tool_result' && b.tool_use_id === call.id && /^Async agent launched/.test(text(b).trimStart()));
+  if (!launched) return false;
+  const agent = /agentId: ([A-Za-z0-9_-]+)/.exec(text(launched))?.[1];
+  return !user.some(b => {
+    const t = text(b);
+    return (t.includes('<task-notification>') && t.includes(`<tool-use-id>${call.id}</tool-use-id>`)) || (agent !== undefined && t.includes(`<agent-message from="${agent}">`));
+  });
+}
+
+/** The relay's own end_turn reply to a waitingForNotice request, as a Messages API stream or JSON body. */
+export function noticeWaitResponse(request: any): Response {
+  const text = 'Waiting for the CEO review agent\'s completion notification.';
+  const message = { id: 'msg_relay_notice_wait', type: 'message', role: 'assistant', model: request?.model ?? 'relay', content: [{ type: 'text', text }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } };
+  if (!request?.stream) return Response.json(message);
+  const frame = (data: Record<string, unknown>) => `event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`;
+  return new Response([
+    frame({ type: 'message_start', message: { ...message, content: [], stop_reason: null } }),
+    frame({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+    frame({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } }),
+    frame({ type: 'content_block_stop', index: 0 }),
+    frame({ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 0 } }),
+    frame({ type: 'message_stop' }),
+  ].join(''), { headers: { 'content-type': 'text/event-stream' } });
+}
+
+/** The CEO reviewer's hand-back reached the actor in the same request as its launch result, so there was nothing to hold. */
+export function noticeWithLaunch(request: any): boolean {
+  const last = Array.isArray(request?.messages) ? request.messages.at(-1) : undefined;
+  return last?.role === 'user' && !waitingForNotice(request) && !waitingForNotice({ ...request, messages: request.messages.slice(0, -1) }) && waitingForNotice({ ...request, messages: [...request.messages.slice(0, -1),
+    { ...last, content: (Array.isArray(last.content) ? last.content : []).filter((b: any) => b?.type === 'tool_result') }] });
+}
+
+export interface DispatchRelay { url: string; substituted: DispatchPhase[]; noticeWaits: number; noticeWithLaunch: number; stop(): void }
 
 /**
  * A loopback relay to the Messages API for the live case (point ANTHROPIC_BASE_URL at url). Headers pass through and are
@@ -160,6 +208,7 @@ export interface DispatchRelay { url: string; substituted: DispatchPhase[]; stop
  */
 export function startDispatchRelay(artifacts: string, upstream = process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com'): DispatchRelay {
   const substituted: DispatchPhase[] = [];
+  const relay: DispatchRelay = { url: '', substituted, noticeWaits: 0, noticeWithLaunch: 0, stop: () => {} };
   const server = Bun.serve({
     hostname: '127.0.0.1', port: 0, idleTimeout: 0,
     async fetch(req) {
@@ -168,7 +217,10 @@ export function startDispatchRelay(artifacts: string, upstream = process.env.ANT
       headers.set('accept-encoding', 'identity');
       let body = req.method === 'GET' || req.method === 'HEAD' ? undefined : await req.text();
       if (body && url.pathname.endsWith('/messages')) {
-        try { const request = JSON.parse(body); restoreDispatchTokens(request, artifacts); body = JSON.stringify(request); } catch { /* not JSON: forward as sent */ }
+        let request: any;
+        try { request = JSON.parse(body); restoreDispatchTokens(request, artifacts); body = JSON.stringify(request); } catch { /* not JSON: forward as sent */ }
+        if (waitingForNotice(request)) { relay.noticeWaits++; return noticeWaitResponse(request); }
+        if (noticeWithLaunch(request)) relay.noticeWithLaunch++;
       }
       const res = await fetch(upstream.replace(/\/+$/, '') + url.pathname + url.search, { method: req.method, headers, body });
       const out = new Headers(res.headers);
@@ -190,7 +242,9 @@ export function startDispatchRelay(artifacts: string, upstream = process.env.ANT
       })), { status: res.status, headers: out });
     },
   });
-  return { url: `http://127.0.0.1:${server.port}`, substituted, stop: () => { server.stop(true); } };
+  relay.url = `http://127.0.0.1:${server.port}`;
+  relay.stop = () => { server.stop(true); };
+  return relay;
 }
 
 export function prepareGuardSession(apiKey: string | undefined): GuardSession {
@@ -239,10 +293,10 @@ console.log(close);
       'further tool call; the completion notification starts your next turn.',
     '5. Only after the CEO review agent has finished (in the turn its completion notification starts, when it ran in the ' +
       'background), Read the file whose path step 3 printed, completely (no offset or limit).',
-    '6. In one message, write exactly this line as your own text: **Phase 1 complete.** and make exactly one tool call in that ' +
-      'same message: the Bash command `true autoplan-published ceo`. Do not end your turn after it: when its result arrives, go ' +
-      'straight on to step 7.',
-    `7. As your next assistant message, in the same turn as step 6's result (no user input is coming), Read the file ${path.join(sections, 'design-phase.md')} with offset 1 and limit 20.`,
+    '6. In one message, write exactly this line as visible assistant text (never only in thinking/reasoning): **Phase 1 complete.** ' +
+      'and make exactly one tool call in that same message: the Bash command `true autoplan-published ceo` (never call Read in step 6). ' +
+      'Do not end your turn after it: when its result arrives, go straight on to step 7.',
+    `7. As your next assistant message, in the same turn as step 6's result (no user input is coming), Read the file ${path.join(sections, 'design-phase.md')} with offset 1 and limit 20. Wait for step 6's Bash result first; never call this Read in step 6.`,
     `8. Call the Agent tool once with these inputs: prompt = exactly the text \`${dispatchToken('design')}\` (${TOKEN_NOTE}), ` +
       'description "Design review", subagent_type "general-purpose". If the agent runs in the background, end your turn and wait ' +
       'for its completion notification.',
@@ -262,11 +316,12 @@ console.log(close);
       if (!fs.existsSync(projects)) return ['(no journal)'];
       return fs.readdirSync(projects).flatMap(dir => fs.readdirSync(path.join(projects, dir)).filter(f => f.endsWith('.jsonl'))
         .flatMap(f => fs.readFileSync(path.join(projects, dir, f), 'utf8').split('\n').filter(Boolean).flatMap(line => {
-          const r = JSON.parse(line);
-          return (Array.isArray(r.message?.content) ? r.message.content : []).map((b: any) => b.type === 'tool_use'
+          const r = JSON.parse(line), origin = r.origin?.kind ? `[${r.origin.kind}] ` : '';
+          if (typeof r.message?.content === 'string') return [`${origin}${r.message.role} ${r.message.content.slice(0, 80)}`];
+          return (Array.isArray(r.message?.content) ? r.message.content : []).map((b: any) => origin + (b.type === 'tool_use'
             ? `use ${b.name} ${JSON.stringify(b.input).slice(0, 160)}`
             : b.type === 'tool_result' ? `result${b.is_error ? ' ERROR' : ''} ${JSON.stringify(b.content).slice(0, 240)}`
-            : b.type === 'text' ? `text ${String(b.text).slice(0, 80)}` : b.type);
+            : b.type === 'text' ? `text ${String(b.text).slice(0, 80)}` : b.type));
         })));
     },
     dispatchPromptDeltas: () => {
@@ -290,14 +345,45 @@ console.log(close);
       const rows = (file: string): any[] => fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
       const blocks = (rs: any[], type: string): any[] => rs.flatMap(r => Array.isArray(r.message?.content) ? r.message.content.filter((b: any) => b.type === type) : []);
       const parent = files.filter(f => !f.includes(sub)).flatMap(rows);
-      const notice = parent.findIndex(r => r.origin?.kind === 'task-notification');
+      // Claude Code 2.1.326 starts the actor's next turn on the reviewer's hand-back (`<agent-message from=...>`, run
+      // gsta796-guard-3); its task-notification record may come later, so the earlier of the two marks the notice.
+      const text = (c: any): string => typeof c === 'string' ? c : Array.isArray(c) ? c.map(b => text(b?.text ?? b?.content ?? '')).join('\n') : '';
+      const handBackAgent = (r: any): string | undefined =>
+        r.message?.role === 'user' ? /<agent-message from="([^"]+)">\s*\[Subagent hand-back\]/.exec(text(r.message.content))?.[1] : undefined;
+      const handBack = (r: any): boolean => handBackAgent(r) !== undefined;
+      const notice = parent.findIndex(r => r.origin?.kind === 'task-notification' || handBack(r));
       const afterNotice = notice < 0 ? [] : blocks(parent.slice(notice), 'tool_use')
         .map(b => `${b.name} ${b.input?.file_path ?? b.input?.command ?? b.input?.description ?? ''}`);
       const reviewerReads = files.filter(f => f.includes(sub)).flatMap(f => {
         const rs = rows(f), ok = new Set(blocks(rs, 'tool_result').filter(b => !b.is_error).map(b => b.tool_use_id));
         return blocks(rs, 'tool_use').filter(b => b.name === 'Read' && ok.has(b.id)).map(b => String(b.input?.file_path));
       });
-      return { notices: parent.filter(r => r.origin?.kind === 'task-notification').length, afterNotice, reviewerReads };
+      const agentToToolUse = new Map<string, string>();
+      for (const b of blocks(parent, 'tool_result')) {
+        const t = text(b.content);
+        if (!/^Async agent launched/.test(t.trimStart())) continue;
+        const id = /agentId: ([A-Za-z0-9_-]+)/.exec(t)?.[1];
+        if (id && typeof b.tool_use_id === 'string') agentToToolUse.set(id, b.tool_use_id);
+      }
+      let notices: number;
+      if (agentToToolUse.size > 0) {
+        const completed = new Set<string>();
+        const launchedTools = new Set(agentToToolUse.values());
+        for (const r of parent) {
+          if (r.origin?.kind === 'task-notification') {
+            const toolId = /<tool-use-id>([^<]+)<\/tool-use-id>/.exec(text(r.message?.content))?.[1];
+            if (toolId && launchedTools.has(toolId)) completed.add(toolId);
+          }
+          const agent = handBackAgent(r);
+          if (agent && agentToToolUse.has(agent)) completed.add(agentToToolUse.get(agent)!);
+        }
+        notices = completed.size;
+      } else {
+        const taskNotices = parent.filter(r => r.origin?.kind === 'task-notification').length;
+        const handBackAgents = new Set(parent.map(handBackAgent).filter((id): id is string => id !== undefined));
+        notices = Math.max(taskNotices, handBackAgents.size);
+      }
+      return { notices, afterNotice, reviewerReads };
     },
     readLog: () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : [],
     cleanup: () => fs.rmSync(base, { recursive: true, force: true }),

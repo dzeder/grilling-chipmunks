@@ -35,7 +35,8 @@ import { scan, type Finding, type RepoVisibility } from "./redact-engine";
 import { CI_RUN_WORD_BEFORE } from "./redact-patterns";
 import { agentNotesLines, splitAgentNotes } from "./agent-notes";
 import { checkTitle, loadPlainTitlePolicy, PLAIN_TITLE_POLICY_PATH, type PlainTitlePolicy } from "./plain-title";
-import { bodyFindingLine, checkBodyShape, foldSections, unfoldSections } from "./pr-body-shape";
+import { bodyFindingLine, checkBodyShape, foldSections, headingLines, keepFor, unfoldSections } from "./pr-body-shape";
+import { isManagedReceiptFooterLine, removeReceiptFooter } from "./pr-receipt-footer";
 import { RECEIPT_FENCE, RUNS_FENCE, RUNS_RE, extractReceipt, placeReceipt, renderReceiptBlock, validateReceipt } from "./ship-receipt";
 import type { ShipReceipt } from "./headless-artifacts";
 import { canonicalRemote } from "./remote-identity";
@@ -98,7 +99,9 @@ export const USAGE = `usage: gstack-post <op> [<target>] [options]
   or the body breaks the shape (PLAIN_BODY: lines; rewrite the body file), or
   the plain-title policy is invalid; nothing posted · 64 usage
   Every PR body is folded before it is sent: the lines above the first ## stay
-  visible (at most 3, docs/writing-prs.md), each ## section becomes a fold.
+  visible (at most 3, docs/writing-prs.md), each ## section becomes a fold except
+  one listed in unfolded_headings (or, without a policy, marked
+  <!-- gstack-post: keep-unfolded --> on its first line).
 `;
 
 interface Request {
@@ -220,6 +223,7 @@ function splitSections(body: string): Section[] {
   const lines = body.split(/(?<=\n)/);
   const notes = agentNotesLines(lines);
   let fence: string | null = null;
+  const heads = headingLines(body);
   let badgeAt = -1;
   let inBadge = false;
   let plain = 0;
@@ -237,11 +241,17 @@ function splitSections(body: string): Section[] {
     }
     const fenceOpen: RegExpExecArray | null = fence === null ? /^ {0,3}(`{3,}|~{3,})/.exec(bare) : null;
     const outside = fence === null && !fenceOpen;
+    if (outside && notes && i > notes.close && isManagedReceiptFooterLine(bare)) {
+      open("footer:pr-receipt-footer", "gstack footer");
+      out.at(-1)!.text += line;
+      openText();
+      continue;
+    }
     if (fenceOpen && bare.trim() === "```" + RECEIPT_FENCE) { open("receipt", "ship receipt"); fence = "receipt"; }
     else if (fence === "receipt") { out.at(-1)!.text += line; if (closes("```")) { fence = null; openText(); } continue; }
     else if (fenceOpen) fence = fenceOpen[1]!;
     else if (fence && closes(fence)) fence = null;
-    else if (fence === null && /^ {0,3}## /.test(bare)) { const title = bare.replace(/^ {0,3}## /, "").trim(); open(`h2:${title.toLowerCase()}`, title); }
+    else if (fence === null && heads[i] && /^ {0,3}## /.test(bare)) { const title = bare.replace(/^ {0,3}## /, "").trim(); open(`h2:${title.toLowerCase()}`, title); }
     if (out.length === 0) openText();
     if (outside && /^ {0,3}<!-- capy-badge:start -->/.test(bare)) { badgeAt = out.at(-1)!.text.length; inBadge = true; }
     else if (inBadge && outside && /<!-- capy-badge:end -->/.test(bare)) inBadge = false;
@@ -304,7 +314,9 @@ export function mergeBodySections(current: string, incoming: string): { body: st
   const after = next[next.indexOf(lone!) + 1];
   const rest = next.filter(n => n !== lone).map(n => n !== after || !n.key.startsWith("text:") ? n : { ...n, key: "text:after-receipt", text: n.text.replace(RUNS_BLOCK_RE, "") });
   const m = mergeSplit(now, rest.filter(n => !(n.key.startsWith("text:") && n.text.trim() === "")), incoming);
-  return { ...m, body: placeReceipt(m.body, intoNotes), replaced: [...m.replaced, "ship receipt"] };
+  const placed = placeReceipt(m.body, intoNotes);
+  const body = next.some(n => n.key === "footer:pr-receipt-footer") ? placed : removeReceiptFooter(placed);
+  return { ...m, body, replaced: [...m.replaced, "ship receipt"] };
 }
 
 const RUNS_BLOCK_RE = new RegExp("^```" + RUNS_FENCE + "[ \\t]*\\r?\\n[\\s\\S]*?\\r?\\n```[ \\t]*(?:\\r?\\n|$)", "m");
@@ -347,10 +359,12 @@ function mergeSplit(now: Section[], next: Section[], incoming: string): { body: 
   };
   const firstHeading = next.findIndex(n => n.key.startsWith("h2:"));
   const isNotes = (s: Section | undefined) => s?.key === NOTES_KEY;
-  const fileNotes = next.filter(n => n.key !== "badge:capy-badge" && n.text.trim() !== "").at(-1);
+  const isFooter = (s: Section | undefined) => s?.key === "footer:pr-receipt-footer";
+  const fileNotes = next.filter(n => n.key !== "badge:capy-badge" && !isFooter(n) && n.text.trim() !== "").at(-1);
   const notesPost = isNotes(fileNotes);
   const managed = notesPost || (firstHeading > 0 && next.slice(0, firstHeading).some(n => n.key === "receipt"));
   const movedReceipt = notesPost && extractReceipt(fileNotes!.text).found;
+  const touchesReceipt = movedReceipt || notesPost || next.some(n => n.key === "receipt" || n.key === NOTES_KEY);
   const stale = managed ? preamble(now) : [];
   const ours = managed ? preamble(next) : [];
   const paired = new Set<Section>([...stale.slice(0, ours.length), ...ours.slice(0, stale.length)]);
@@ -360,6 +374,8 @@ function mergeSplit(now: Section[], next: Section[], incoming: string): { body: 
   for (const [i, s] of now.entries()) {
     if (movedReceipt && s.key === "receipt") { replaced.push(s.label); continue; }
     if (movedReceipt && now[i - 1]?.key === "receipt" && s.key.startsWith("text:") && !s.text.trim()) continue;
+    if (touchesReceipt && isFooter(s) && !next.some(isFooter)) { dropped.push(s.label); continue; }
+    if (touchesReceipt && isFooter(now[i - 1]) && s.key.startsWith("text:") && !s.text.trim()) continue;
     if (stale.includes(s)) {
       const line = s.text.trim().split(/\r?\n/)[0]!;
       if (paired.has(s)) replaced.push(s.label);
@@ -374,16 +390,18 @@ function mergeSplit(now: Section[], next: Section[], incoming: string): { body: 
   const fresh = next.filter(n => !used.has(n));
   for (const n of next) if (fresh.includes(n) || (ours.includes(n) && !paired.has(n))) added.push(n.label);
   const badge = (s: Section) => s.key === "badge:capy-badge";
-  const first = fresh.filter(n => !n.key.startsWith("h2:") && !badge(n) && !isNotes(n));
+  const first = fresh.filter(n => !n.key.startsWith("h2:") && !badge(n) && !isFooter(n) && !isNotes(n));
   if (now.length === 0) return { body: incoming, replaced, kept, added, dropped };
   const lead = merged[0]?.key === "text:lead" && merged[0].text.trim() ? 1 : 0;
   const tail = merged.length && badge(merged.at(-1)!) ? merged.length - 1 : merged.length;
-  const all = [...merged.slice(0, lead), ...first, ...merged.slice(lead, tail), ...fresh.filter(n => n.key.startsWith("h2:")), ...merged.slice(tail), ...fresh.filter(badge)];
+  const all = [...merged.slice(0, lead), ...first, ...merged.slice(lead, tail), ...fresh.filter(n => n.key.startsWith("h2:")), ...merged.slice(tail), ...fresh.filter(isFooter), ...fresh.filter(badge)];
   for (const t of [...ours].reverse()) all.splice(all.indexOf(next[next.indexOf(t) - 1]!) + 1, 0, t);
   const sectionNotes = [...all, ...fresh.filter(isNotes)].filter((s, i, list) => isNotes(s) || (s.key.startsWith("text:") && !s.text.trim() && isNotes(list[i - 1])));
   const rest = all.filter(s => !sectionNotes.includes(s));
-  const badges = rest.length && badge(rest.at(-1)!) ? rest.splice(rest.findLastIndex(s => !badge(s)) + 1) : [];
-  all.splice(0, all.length, ...rest, ...sectionNotes, ...badges);
+  const footers = rest.filter(isFooter);
+  const withoutFooters = rest.filter((s, i, list) => !isFooter(s) && !(s.key.startsWith("text:") && !s.text.trim() && isFooter(list[i - 1])));
+  const badges = withoutFooters.length && badge(withoutFooters.at(-1)!) ? withoutFooters.splice(withoutFooters.findLastIndex(s => !badge(s)) + 1) : [];
+  all.splice(0, all.length, ...withoutFooters, ...sectionNotes, ...footers, ...badges);
   const fromFile = (s: Section) => next.includes(s);
   const body = all.map((s, i) => {
     const after = all[i + 1];
@@ -569,7 +587,7 @@ const RECEIPT_LINE_IDS = [
   /(?<=(?<![\w-])ci_carried=(?:[\w.\/-]+:\d{11,20}\/\d{1,4},)*[\w.\/-]+:)(\d{11,20})(?=\/\d{1,4}(?![\w\/]))/dg,
   /@([0-9a-f]{12}) \(\d+ checks, current for ([0-9a-f]{12})\)/dg,
 ];
-type Span = { line: number; from: number; to: number };
+type Span = { line: number; from: number; to: number; card?: true };
 const lineIdSpans = (text: string, line: number): Span[] => RECEIPT_LINE_IDS.flatMap(re => [...text.matchAll(re)].flatMap(m => m.indices!.slice(1).flatMap(ix => ix ? [{ line, from: ix[0] + 1, to: ix[1] }] : [])));
 
 /**
@@ -582,6 +600,8 @@ const lineIdSpans = (text: string, line: number): Span[] => RECEIPT_LINE_IDS.fla
  * outside a fenced code block that opens with a receipt-line prefix (RECEIPT_LINE), its RECEIPT_LINE_IDS values. Only
  * those writers' own output qualifies, so a hand-written, schema-invalid, malformed or unclosed block exempts nothing, and the same number in
  * prose, in any other code block (a receipt-prefixed line inside one included), on a line without a receipt prefix or under any other key still reports.
+ * The two session-id spans (the receipt's run and each runs line's run) are marked card: a pii.cc finding is skipped only when its whole digit
+ * run lies inside one of them (gstack#4725); every other span clears pii.phone.e164 only.
  */
 function receiptIdSpans(text: string): Span[] {
   const lines = text.split("\n");
@@ -612,16 +632,16 @@ function receiptIdSpans(text: string): Span[] {
       }
       return { line, v };
     };
-    const span = (path: Array<string | number>, shape = /^\d{11,20}(?:\/\d{1,4})?$/) => {
+    const span = (path: Array<string | number>, shape = /^\d{11,20}(?:\/\d{1,4})?$/, card?: true) => {
       const { line, v } = at(path);
       if (!shape.test(typeof v === "number" ? String(v) : typeof v === "string" ? v : "")) return;
       const t = lines[line]!;
       const key = path.at(-1);
       const from = t.length - t.trimStart().length + (typeof key === "string" ? JSON.stringify(key).length + 2 : 0) + 1;
-      spans.push({ line: line + 1, from, to: from + JSON.stringify(v).length - 1 });
+      spans.push({ line: line + 1, from, to: from + JSON.stringify(v).length - 1, ...(card ? { card } : {}) });
     };
     const ids = (path: Array<string | number>) => { const { line } = at(path); spans.push(...lineIdSpans(lines[line]!, line + 1)); };
-    span(["run"], SESSION_ID);
+    span(["run"], SESSION_ID, true);
     if (typeof receipt.pregate === "string") ids(["pregate"]);
     receipt.requires_remote?.forEach((_, i) => ids(["requires_remote", i]));
     receipt.ci_carried?.forEach((_, i) => span(["ci_carried", i, "run"]));
@@ -637,7 +657,7 @@ function receiptIdSpans(text: string): Span[] {
       if (typeof entry.head !== "string" || !/^[0-9a-f]{40}$/.test(entry.head) || typeof entry.run !== "string" || !SESSION_ID.test(entry.run)) continue;
       const before = Object.keys(entry).slice(0, Object.keys(entry).indexOf("run"));
       const from = JSON.stringify(Object.fromEntries(before.map(k => [k, entry[k]]))).length + (before.length ? 1 : 0) + '"run":'.length;
-      spans.push({ line: i + 1, from, to: from + JSON.stringify(entry.run).length - 1 });
+      spans.push({ line: i + 1, from, to: from + JSON.stringify(entry.run).length - 1, card: true });
     }
   }
   return spans;
@@ -650,9 +670,12 @@ function scanParts(parts: Array<[Part, string]>, vis: RepoVisibility, selfEmail:
   for (const [part, text] of parts) {
     const result = scan(text, { repoVisibility: vis, allowlist, ...(selfEmail ? { selfEmail } : {}) });
     oversize ||= result.oversize;
-    const runIds = result.findings.some(f => f.id === "pii.phone.e164") ? [...receiptIdSpans(text), ...approvalsGrantStopSpans(text)] : [];
+    const runIds: Span[] = result.findings.some(f => f.id === "pii.phone.e164" || f.id === "pii.cc") ? [...receiptIdSpans(text), ...approvalsGrantStopSpans(text)] : [];
+    const lines = text.split("\n");
+    const cardEnd = (f: Finding) => { const re = /\b(?:\d[ -]?){13,19}\b/y; re.lastIndex = f.col - 1; return re.exec(lines[f.line - 1] ?? "") ? re.lastIndex : Infinity; };
     for (const finding of result.findings) {
       if (finding.id === "pii.phone.e164" && runIds.some(s => s.line === finding.line && s.from <= finding.col && finding.col <= s.to)) continue;
+      if (finding.id === "pii.cc" && runIds.some(s => s.card && s.line === finding.line && s.from <= finding.col && cardEnd(finding) <= s.to)) continue;
       found.push({ part, finding });
     }
   }
@@ -770,7 +793,7 @@ function plainTitle(env: PostEnv, title: string, policy: PlainTitlePolicy | null
  */
 function plainBody(env: PostEnv, body: string, policy: PlainTitlePolicy | null | "invalid", createdAt: () => string | undefined, comment = false): boolean {
   if (policy === "invalid") return false;
-  const findings = comment ? (policy ? checkBodyShape(`<details>\n\n${body}\n\n</details>`, policy.terms).filter(f => f.kind === "term") : []) : checkBodyShape(body, policy?.terms ?? []);
+  const findings = comment ? (policy ? checkBodyShape(`<details>\n\n${body}\n\n</details>`, policy.terms).filter(f => f.kind === "term") : []) : checkBodyShape(body, policy?.terms ?? [], keepFor(policy));
   if (!findings.length) return true;
   const when = comment || !policy ? undefined : createdAt();
   const refuse = !!policy && !comment && (when === undefined || Date.parse(when) >= Date.parse(policy.body_since ?? policy.since));
@@ -788,9 +811,9 @@ export function runPost(argv: string[], env: PostEnv, configBin = "gstack-config
   try {
     const req = parseArgs(argv);
     if (req.op === "fold") {
-      const folded = foldSections(readText(env, req.bodyFile!, "body"));
+      const policy = plainPolicy(env), folded = foldSections(readText(env, req.bodyFile!, "body"), policy === "invalid" ? [] : policy?.unfolded_headings);
       env.out(folded.endsWith("\n") ? folded : folded + "\n");
-      return plainBody({ ...env, out: env.err }, folded, plainPolicy(env), () => undefined) ? EXIT.posted : EXIT.plainTitle;
+      return plainBody({ ...env, out: env.err }, folded, policy, () => undefined) ? EXIT.posted : EXIT.plainTitle;
     }
     const remote = resolveRemote(env, req.host);
     if (req.op === "reply" && remote.kind !== "github") throw new UsageError("reply is supported on GitHub only");
@@ -810,7 +833,7 @@ export function runPost(argv: string[], env: PostEnv, configBin = "gstack-config
       const list = (names: string[]) => (names.length ? names.join(", ") : "none");
       env.err(`gstack-post: pr-body merged by section: replaced ${list(m.replaced)}; kept ${list(m.kept)}; added ${list(m.added)}${m.dropped.length ? `; dropped ${m.dropped.join(", ")}` : ""}\n`);
     }
-    if (body !== undefined && (req.op === "pr-body" || req.op === "pr-create")) body = foldSections(body);
+    if (body !== undefined && (req.op === "pr-body" || req.op === "pr-create")) body = foldSections(body, policy === "invalid" ? [] : policy?.unfolded_headings);
     const createdAt = () => { const r = env.run("gh", ["pr", "view", n!, "--json", "createdAt", "--jq", ".createdAt"]); return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : undefined; };
     const bodyOk = body === undefined || req.op === "issue-create" || plainBody(env, body, policy, req.op === "pr-create" ? () => undefined : createdAt, COMMENT_OPS.has(req.op));
     if (!titleOk || !bodyOk) return EXIT.plainTitle;
@@ -820,7 +843,7 @@ export function runPost(argv: string[], env: PostEnv, configBin = "gstack-config
     if (body !== undefined) parts.push(["body", body]);
     const leaked = parts.flatMap(([, text]) => securityFingerprints(text));
     if (leaked.length) {
-      env.err(`gstack-post: refused, the text names security finding ${[...new Set(leaked)].join(", ")}. GitHub text is public: write the security finding as the redacted line gstack prints (security finding, details recorded privately) and keep its location and reason in the private record (docs/troubleshooting.md#security-finding-in-body). Nothing was posted.\n`);
+      env.err(`gstack-post: refused, the text names security finding ${[...new Set(leaked)].join(", ")}. GitHub text is public: write the security finding as the redacted line gstack prints (security finding, details recorded privately) and keep its location and reason in the private record (crew/docs/troubleshooting.md#security-finding-in-body). Nothing was posted.\n`);
       return EXIT.refused;
     }
 
