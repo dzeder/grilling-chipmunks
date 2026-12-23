@@ -59,7 +59,7 @@ pytest==9.2.0
     #   sf-skills (pyproject.toml)
 pytest-cov==7.1.0
     # via sf-skills (pyproject.toml)
-pytest-xdist==3.8.0
+pytest-xdist==3.9.0
     # via sf-skills (pyproject.toml)
 pytokens==0.4.1
     # via black
@@ -85,13 +85,13 @@ markdown>=3.10.3
 
 # Content Watcher
 feedparser>=6.0.14
-google-api-python-client>=2.203.0
+google-api-python-client>=2.204.1
 beautifulsoup4>=4.15.0
 requests>=2.34.2
 
 # Utilities
 httpx>=0.29.0
-pyyaml>=6.0.4
+pyyaml>=6.0.5
 python-dotenv>=1.2.4
 tenacity>=9.2.1
 
