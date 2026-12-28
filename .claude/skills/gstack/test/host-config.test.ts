@@ -29,7 +29,7 @@ import {
 import { CODEX_SUBAGENT_DISPATCH } from '../hosts/codex';
 import { HOST_PATHS } from '../scripts/resolvers/types';
 import { RESOLVERS } from '../scripts/resolvers';
-import { expectTokens } from './helpers/prompt-structure';
+import { expectAbsent, expectTokens } from './helpers/prompt-structure';
 import { runGeneration } from '../scripts/gen-skill-docs';
 import { readSkillStartup } from './helpers/skill-startup';
 
@@ -398,7 +398,7 @@ describe('host-config-export.ts CLI', () => {
     const lines = stdout.split('\n');
     expect(lines).toContain('bin');
     expect(lines).toContain('ETHOS.md');
-    expect(lines).toContain('review/checklist.md');
+    expect(lines).toContain('review/greptile-triage.md');
   });
 
   test('opencode symlinks returns nested runtime assets', () => {
@@ -408,11 +408,8 @@ describe('host-config-export.ts CLI', () => {
     expect(lines).toContain('bin');
     expect(lines).toContain('browse/dist');
     expect(lines).toContain('browse/bin');
-    expect(lines).toContain('review/design-checklist.md');
     expect(lines).toContain('review/greptile-triage.md');
     expect(lines).toContain('review/specialists');
-    expect(lines).toContain('qa/templates');
-    expect(lines).toContain('qa/references');
     expect(lines).toContain('plan-devex-review/dx-hall-of-fame.md');
   });
 
@@ -502,7 +499,7 @@ describe('golden-file regression', () => {
     expect(current).toBe(golden);
   });
 
-  test('Codex render names no Claude-only subagent call, and /ship starts its audits with spawn_agent and wait_agent (#4476)', () => {
+  test('Codex render names no Claude-only subagent call (#4476)', () => {
     const root = path.join(GOLDEN_OUT, '.agents', 'skills');
     const claudeOnly = /subagent_type|run_in_background|TaskStop|task-notification|\bAgent tool\b/;
     const offenders: string[] = [];
@@ -519,12 +516,6 @@ describe('golden-file regression', () => {
     };
     walk(root);
     expect(offenders).toEqual([]);
-
-    const coverage = fs.readFileSync(path.join(root, 'gstack-ship', 'sections', 'test-coverage.md'), 'utf-8');
-    expect(coverage).toContain('`spawn_agent`');
-    expect(coverage).toContain('`wait_agent`');
-    expect(coverage).toContain('Wait for its LAST-line JSON before applying the coverage gate.');
-    expect(fs.readFileSync(path.join(ROOT, 'ship', 'sections', 'test-coverage.md'), 'utf-8')).toContain('`run_in_background: false`');
   });
 
   test('every Codex subagent start passes fork_turns: "none", so reviewers start without the parent conversation (GST-3091)', () => {
@@ -552,7 +543,7 @@ describe('golden-file regression', () => {
     };
     walk(root);
     expect(offenders).toEqual([]);
-    for (const skill of ['gstack-design-review/sections/outside-voices.md', 'gstack-plan-design-review/SKILL.md', 'gstack-autoplan/SKILL.md', 'gstack-context-restore/SKILL.md']) {
+    for (const skill of ['gstack-plan-design-review/SKILL.md', 'gstack-context-restore/SKILL.md']) {
       expect(fs.readFileSync(path.join(root, skill), 'utf-8'), skill).toContain('fork_turns: "none"');
     }
   });
@@ -628,9 +619,8 @@ describe('host config correctness', () => {
     expect(factory.frontmatter.conditionalFields![0].add).toEqual({ 'disable-model-invocation': true });
   });
 
-  test('codex restores outside-review resolvers while retaining the Review Army restriction', () => {
-    expect(codex.suppressedResolvers).toContain('REVIEW_ARMY');
-    for (const resolver of ['CODEX_SECOND_OPINION', 'ADVERSARIAL_STEP', 'CODEX_PLAN_REVIEW', 'CODEX_DOC_REVIEW', 'DESIGN_OUTSIDE_VOICES']) {
+  test('codex renders both code reviewers', () => {
+    for (const resolver of ['REVIEW_ARMY', 'CODEX_SECOND_OPINION', 'ADVERSARIAL_STEP', 'CODEX_PLAN_REVIEW', 'CODEX_DOC_REVIEW', 'DESIGN_OUTSIDE_VOICES']) {
       expect(codex.suppressedResolvers).not.toContain(resolver);
     }
   });
@@ -701,6 +691,7 @@ describe('host contract: one tier vocabulary everywhere', () => {
   const setupSrc = fs.readFileSync(path.join(ROOT, 'setup'), 'utf8');
   const registrySrc = fs.readFileSync(path.join(ROOT, 'bin', 'gstack-install-registry.sh'), 'utf8');
   const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
+  const hostsDoc = fs.readFileSync(path.join(ROOT, 'docs', 'hosts.md'), 'utf8');
   const hostDoc = fs.readFileSync(path.join(ROOT, 'docs', 'ADDING_A_HOST.md'), 'utf8');
   const byTier = (tier: string) => ALL_HOST_CONFIGS.filter(c => c.tier === tier).map(c => c.name);
 
@@ -716,7 +707,7 @@ describe('host contract: one tier vocabulary everywhere', () => {
 
   test('only hosts that run gstack hooks claim enforced safety', () => {
     for (const c of ALL_HOST_CONFIGS) {
-      expect(c.capabilities.safetyHooks).toBe(c.name === 'claude' ? 'enforced' : 'advisory');
+      expect(c.capabilities.safetyHooks).toBe(c.name === 'claude' || c.name === 'codex' ? 'enforced' : 'advisory');
     }
   });
 
@@ -749,13 +740,13 @@ describe('host contract: one tier vocabulary everywhere', () => {
     expect(help).toContain('--host auto');
   });
 
-  test('README host matrix has one row per host with its tier and install command', () => {
-    const start = readme.indexOf('| Agent | Tier |');
-    expect(start, 'README has the host matrix').toBeGreaterThan(-1);
-    const rows = readme.slice(start).split('\n').slice(2).filter(l => l.startsWith('|'));
+  test('docs/hosts.md host matrix has one row per host with its tier and install command', () => {
+    const start = hostsDoc.indexOf('| Agent | Tier |');
+    expect(start, 'docs/hosts.md has the host matrix').toBeGreaterThan(-1);
+    const rows = hostsDoc.slice(start).split('\n').slice(2).filter(l => l.startsWith('|'));
     for (const c of ALL_HOST_CONFIGS) {
       const row = rows.find(r => r.includes(`\`--host ${c.name}\``));
-      expect(row, `README matrix row for ${c.name}`).toBeTruthy();
+      expect(row, `docs/hosts.md matrix row for ${c.name}`).toBeTruthy();
       expect(row!.split('|')[2].trim().toLowerCase()).toBe(c.tier);
       const safety = c.capabilities.safetyHooks === 'enforced' ? 'enforced' : 'advisory';
       expect(row!.toLowerCase()).toContain(safety);
@@ -773,6 +764,7 @@ describe('host contract: one tier vocabulary everywhere', () => {
   test('ADDING_A_HOST.md no longer claims zero setup code changes', () => {
     expect(hostDoc).not.toMatch(/zero code changes to setup/i);
     expect(readme).not.toMatch(/one TypeScript config file, zero code changes/i);
+    expect(hostsDoc).not.toMatch(/one TypeScript config file, zero code changes/i);
   });
 });
 
@@ -899,7 +891,8 @@ describe('Antigravity CLI host render', () => {
       expect(md).not.toContain('.codex/skills');
       expect(md).not.toMatch(/\.gemini\/(?:config\/)?skills/);
     }
-    expect(read('gstack-review')).toContain('_r=~/.gemini/antigravity-cli/skills/gstack');
+    expect(read('gstack-review')).toContain('GSTACK_ROOT=~/.gemini/antigravity-cli/skills/gstack');
+    expect(fs.readFileSync(path.join(dir, 'gstack-review', 'sections', 'edge-case-audit.md'), 'utf8')).toContain('_r=~/.gemini/antigravity-cli/skills/gstack');
     expect(read('gstack-upgrade')).toContain('$HOME/.gemini/antigravity-cli/skills/gstack/.source-path');
     expect(read('gstack-upgrade')).toContain('./setup --host agy --refresh-registered');
   });
@@ -910,7 +903,8 @@ describe('Antigravity CLI host render', () => {
     expect(glossary).toBeGreaterThan(-1);
     expect(glossary).toBeLessThan(md.indexOf('Read the echoed `KEY: value` STATUS lines'));
     const line = md.slice(glossary, md.indexOf('\n', glossary));
-    expectTokens(line, ['`ask_question`', '`run_command`', '`view_file`', '`write_to_file`', '`replace_file_content`', '`grep_search`', '`find_by_name`', '`invoke_subagent`']);
+    expectTokens(line, ['`ask_question`', '`run_command`', '`read_file`', '`write_file`', '`edit_file`', '`Edits`', '`invoke_subagent`', '800 lines', '45 KiB']);
+    expectAbsent(line, ['`view_file`', '`write_to_file`', '`replace_file_content`', '`multi_replace_file_content`', '`grep_search`', '`find_by_name`']);
   });
 
   test('frontmatter keeps only name and description, and every name equals its directory', () => {
@@ -942,7 +936,10 @@ describe('Gemini CLI host render', () => {
       expect(md).not.toContain('.codex/skills');
       expect(md).not.toContain('antigravity-cli/skills');
     }
-    expect(read('gstack-review')).toContain('_r=~/.gemini/skills/gstack');
+    expect(read('gstack-review')).toContain('_d=.gemini/skills/gstack');
+    expect(read('gstack-review')).toContain('GSTACK_ROOT=~/$_d');
+    expect(fs.readFileSync(path.join(dir, 'gstack-review', 'sections', 'edge-case-audit.md'), 'utf8')).toContain('_d=.gemini/skills/gstack');
+    expect(fs.readFileSync(path.join(dir, 'gstack-review', 'sections', 'edge-case-audit.md'), 'utf8')).toContain('_r=~/$_d');
     expect(read('gstack-upgrade')).toContain('$HOME/.gemini/skills/gstack/.source-path');
     expect(read('gstack-upgrade')).toContain('./setup --host gemini --refresh-registered');
   });
@@ -954,7 +951,9 @@ describe('Gemini CLI host render', () => {
     expect(glossary).toBeLessThan(md.indexOf('Read the echoed `KEY: value` STATUS lines'));
     const line = md.slice(glossary, md.indexOf('\n', glossary));
     expectTokens(line, ['`ask_user`', '`run_shell_command`', '`read_file`', '`write_file`', '`replace`', '`grep_search`', '`glob`', '`invoke_agent`', '`exit_plan_mode`', '`activate_skill`']);
-    expectTokens(line, ['Antigravity', '`run_command`', '`view_file`', '`ask_question`']);
+    const agyNote = line.slice(line.indexOf('In Antigravity CLI'));
+    expectTokens(agyNote, ['Antigravity', '`run_command`', '`read_file`', '`ask_question`']);
+    expectAbsent(line, ['`view_file`']);
   });
 
   test('frontmatter keeps only name and description, and every name equals its directory', () => {

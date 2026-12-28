@@ -72,5 +72,57 @@ schema transport removes), so the comparison counts it against the new request o
 valid `old-a` a07 samples also scored 4/4/4. The old
 request failed to parse 2 of 144 samples; the new one 0 of 72. The failed landing condition
 triggers the UC3 prose step, which is deferred to TODOS. Its `manifest.json` entry was priced
-separately (`priced_at`, `funding`) and is maintained by hand: the `manifest` command rewrites
-the whole file, so keep that entry when regenerating.
+separately (`priced_at`, `funding`) and was added by hand.
+
+## Default judge on `claude-fable-5-2` (GST-3801, 2026-11-25)
+
+The default judge (`CLAUDE_JUDGE_EVAL_MODEL`, `lib/eval-model.ts`) moved from
+`claude-fable-5-1` to `claude-fable-5-2` in #4811. None of this directory's live
+corpora served it: `arm` and `arm-pair` belong to the arm benchmark, whose judge
+stays pinned to `claude-fable-5-1` (`ARM_JUDGE_MODEL`) for its frozen
+preregistration, and the other corpora serve no configuration. So the check on
+5.2 used the labelled controls that already exist next to the default judge's callers:
+
+| Labelled controls | Items | `claude-fable-5-2` | `claude-fable-5-1` |
+|---|---|---|---|
+| `plan-decision-classification` (`test/fixtures/plan-decision-classification.ts`) | 4 calibrations | PASS 1/1 (4 judge calls, each recorded as `claude-fable-5-2`) | not rerun |
+| `plan-devex-peer-comparison-classification` (`test/fixtures/devex-peer-comparison-classification.ts`) | 3 calibrations | PASS 1/1 | not rerun |
+| `test/redact-semantic-pass.eval.ts` | 5 flag, 5 clean, 1 injection | 11/11 | 11/11 (same items, `GSTACK_EVAL_MODEL_JUDGE`) |
+
+Every input agreed with its label on 5.2: 18 labelled inputs (4 + 3 + 11), one sample
+each, and the 11 redaction inputs also agreed on 5.1 when run as a pair. That is not
+a kappa estimate: it shows the new judge did not move on these controls and says
+nothing finer. The runs were local (run id `gsta856-judge52`, 2026-11-25), outside CI.
+
+The remaining callers of the default judge have no labelled outputs to replay, so
+they were not recalibrated: `safety-ship-stale-evidence` (gate tier),
+`outcomeJudge` (`qa-b6/b7/b8`), `judgePosture` (office-hours and plan-ceo energy
+cases), the DESIGN.md quality judge, `diagram-authoring-quality`,
+the planning-wave judges, `office-hours-section-loading`
+and `plan-ceo-split-overflow` (periodic or marathon). Calibrating any of them means
+building a labelled corpus first. `test/helpers/benchmark-judge.ts` scores
+`gstack-model-benchmark --judge` output for people and gates no test.
+
+## Arm benchmark judge on `gemini-4-neon` (2026-12-23): not calibrated
+
+New arm-benchmark runs use Neon (`ARM_JUDGE_MODEL`), independent of Claude, and start a new
+series (`test/fixtures/arm-benchmark/BASELINE-2026-12.md`). The saved `arm` and
+`arm-pair` runs above stay labelled `claude-fable-5-1` (`ARM_CALIBRATED_JUDGE_MODEL`)
+and do not certify the new judge: `pairJudgeDecides` refuses a calibration made with
+another model. Both 5.1 configs are now historical: `scripts/judge-calibration.ts` analyzes
+them and refuses to price, run or resume them. The live configs read the same corpora
+and save under their own directories:
+
+| Live config | Corpus | Calls | Estimate |
+|---|---|---|---|
+| `arm-gemini-4-neon` | `arm` | 216 | $1.85 |
+| `arm-pair-gemini-4-neon` | `arm-pair` | 144 | $2.17 |
+
+Estimates use the saved token counts at $3 and $15 per million tokens. Neither run has
+been made. `manifest` estimates live configs offline at 3 UTF-8 bytes per input token
+and writes `<config>/manifest.json`; the root manifest is the October comparison.
+
+Before each call, the runner reserves one input token per byte of prompt and schema,
+256 more for message framing, and the full output limit. It replaces that reservation
+with priced usage when reported. A row with `usage: null` keeps the reservation in
+`cost_usd`, including on resume. This is a budget debit, not a measured charge.

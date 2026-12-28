@@ -25,6 +25,23 @@ GSTACK_BUN_CONFIG=/dev/null; case "${OSTYPE:-}" in msys*|cygwin*) if command -v 
 
 GSTACK_DIR="${GSTACK_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 SCRIPT_DIR="$GSTACK_DIR/bin"
+_lab_early_active=0
+if [ -r "$(dirname "$0")/gstack-lab-env.sh" ]; then
+  . "$(dirname "$0")/gstack-lab-env.sh" 2>/dev/null && gstack_lab_active && _lab_early_active=1
+elif [ -n "${GSTACK_LAB_ACTIVE:-}" ]; then
+  case "${GSTACK_LAB_ACTIVE:-}" in *$'\n'*|*$'\r'*) _lab_early_active=1 ;; esac
+  if [ "$_lab_early_active" -eq 0 ]; then
+    if printf '%s' "${GSTACK_LAB_ACTIVE:-}" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+      _lab_early_active=1
+    else
+      _le_t="${GSTACK_LAB_ACTIVE:-}"
+      while [ "${_le_t# }" != "$_le_t" ]; do _le_t="${_le_t# }"; done
+      while [ "${_le_t% }" != "$_le_t" ]; do _le_t="${_le_t% }"; done
+      case "$(printf '%s' "$_le_t" | LC_ALL=C tr 'A-Z' 'a-z')" in ""|0|false|off|no) ;; *) _lab_early_active=1 ;; esac
+    fi
+  fi
+fi
+[ "$_lab_early_active" -eq 1 ] && exit 0
 # Windows git-bash (#1950): pwd yields a POSIX path (/c/Users/...), which Bun
 # on Windows cannot resolve as an ES module specifier in bun -e imports.
 case "$(uname -s)" in
@@ -36,7 +53,6 @@ STATE_DIR="$_gstack_sr_root"
 ANALYTICS_DIR="$STATE_DIR/analytics"
 JSONL_FILE="$ANALYTICS_DIR/skill-usage.jsonl"
 PENDING_DIR="$ANALYTICS_DIR"  # .pending-* files live here
-CONFIG_CMD="$GSTACK_DIR/bin/gstack-config"
 VERSION_FILE="$GSTACK_DIR/VERSION"
 
 # ─── Parse flags ─────────────────────────────────────────────
@@ -46,8 +62,6 @@ OUTCOME="unknown"
 USED_BROWSE="false"
 SESSION_ID=""
 ERROR_CLASS=""
-ERROR_MESSAGE=""
-FAILED_STEP=""
 EVENT_TYPE="skill_run"
 SOURCE=""
 # Security-event fields (populated only when --event-type attack_attempt)
@@ -60,6 +74,9 @@ NO_SWEEP=""
 # Next-telemetry fields (docs/privacy.md): fixed lists, a random session id, versions.
 HOST=""; MODEL_FAMILY=""; INVOKED=""; EXIT_REASON=""; CHECKS=""; ROUTING=""
 HARNESS_SESSION=""; FROM_VERSION=""; UPGRADE_ERROR=""
+# Optional local-only run-manifest fields (written to run-manifests.jsonl, never skill-usage.jsonl)
+HAS_MANIFEST_FLAG=""
+PROMPT_SHA=""; RESOLVED_MODEL=""; BASE_SHA=""; COST_USD=""; ISSUE_ID=""; PR_NUM=""; HEAD_SHA=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -70,11 +87,11 @@ while [ $# -gt 0 ]; do
     --used-browse)   USED_BROWSE="$2"; shift 2 ;;
     --session-id)    SESSION_ID="$2"; shift 2 ;;
     --error-class)   ERROR_CLASS="$2"; shift 2 ;;
-    --error-message) ERROR_MESSAGE="$2"; shift 2 ;;
-    --failed-step)   FAILED_STEP="$2"; shift 2 ;;
+    # Older skill text still passes these two. Free text is never recorded (docs/privacy.md).
+    --error-message|--failed-step) shift; [ $# -gt 0 ] && shift ;;
     --event-type)    EVENT_TYPE="$2"; shift 2 ;;
     --source)        SOURCE="$2"; shift 2 ;;
-    # Security event fields — emitted by browse/src/security.ts logAttempt()
+    # Security event fields: nothing in gstack sends them today; the row keeps its shape.
     --url-domain)    SEC_URL_DOMAIN="$2"; shift 2 ;;
     --payload-hash)  SEC_PAYLOAD_HASH="$2"; shift 2 ;;
     --confidence)    SEC_CONFIDENCE="$2"; shift 2 ;;
@@ -89,6 +106,13 @@ while [ $# -gt 0 ]; do
     --harness-session) HARNESS_SESSION="$2"; shift 2 ;;
     --from-version)    FROM_VERSION="$2"; shift 2 ;;
     --upgrade-error)   UPGRADE_ERROR="$2"; shift 2 ;;
+    --prompt-sha)      HAS_MANIFEST_FLAG=1; if [ $# -ge 2 ] && [ "${2#--}" = "$2" ]; then PROMPT_SHA="$2"; shift 2; else shift; fi ;;
+    --resolved-model)  HAS_MANIFEST_FLAG=1; if [ $# -ge 2 ] && [ "${2#--}" = "$2" ]; then RESOLVED_MODEL="$2"; shift 2; else shift; fi ;;
+    --base-sha)        HAS_MANIFEST_FLAG=1; if [ $# -ge 2 ] && [ "${2#--}" = "$2" ]; then BASE_SHA="$2"; shift 2; else shift; fi ;;
+    --cost-usd)        HAS_MANIFEST_FLAG=1; if [ $# -ge 2 ] && [ "${2#--}" = "$2" ]; then COST_USD="$2"; shift 2; else shift; fi ;;
+    --issue-id)        HAS_MANIFEST_FLAG=1; if [ $# -ge 2 ] && [ "${2#--}" = "$2" ]; then ISSUE_ID="$2"; shift 2; else shift; fi ;;
+    --pr)              HAS_MANIFEST_FLAG=1; if [ $# -ge 2 ] && [ "${2#--}" = "$2" ]; then PR_NUM="$2"; shift 2; else shift; fi ;;
+    --head)            HAS_MANIFEST_FLAG=1; if [ $# -ge 2 ] && [ "${2#--}" = "$2" ]; then HEAD_SHA="$2"; shift 2; else shift; fi ;;
     *) shift ;;
   esac
 done
@@ -108,7 +132,7 @@ fi
 
 # ─── Read telemetry tier ─────────────────────────────────────
 # gstack-telemetry-tier adds the Capy opt-in to this machine's setting.
-TIER="$("$GSTACK_DIR/bin/gstack-telemetry-tier" 2>/dev/null || "$CONFIG_CMD" get telemetry 2>/dev/null || true)"
+TIER="$("$GSTACK_DIR/bin/gstack-telemetry-tier" 2>/dev/null || true)"
 TIER="${TIER:-off}"
 
 # Validate tier
@@ -229,36 +253,9 @@ EVENT_TYPE="$(json_safe "$EVENT_TYPE")"
 REPO_SLUG="$(json_safe "$REPO_SLUG")"
 BRANCH="$(json_safe "$BRANCH")"
 
-# Escape null fields — sanitize ERROR_CLASS and FAILED_STEP via json_safe()
+# Escape null fields — sanitize ERROR_CLASS via json_safe()
 ERR_FIELD="null"
 [ -n "$ERROR_CLASS" ] && ERR_FIELD="\"$(json_safe "$ERROR_CLASS")\""
-
-# error_message goes through the redaction engine before it touches disk
-# (#1947): stack traces and failed-API errors can embed credentials, paths,
-# and hostnames. Every finding span becomes <REDACTED-{id}>; the rest of the
-# message survives for crash triage. The bun snippet emits a JSON-encoded
-# string (quotes included) ready to drop into the printf below. FAIL CLOSED:
-# if bun / the engine is unavailable, the scan errors, or the output doesn't
-# look like a JSON string, the whole message becomes null — never raw.
-ERR_MSG_FIELD="null"
-if [ -n "$ERROR_MESSAGE" ]; then
-  ERR_MSG_FIELD="$(printf '%s' "$ERROR_MESSAGE" | GSTACK_LIB_DIR="$SCRIPT_DIR/../lib" bun --no-env-file --config="${GSTACK_BUN_CONFIG:-/dev/null}" -e "
-const { redactFindingSpans } = await import(process.env.GSTACK_LIB_DIR + '/redact-engine.ts');
-const input = await Bun.stdin.text();
-const out = redactFindingSpans(input, { repoVisibility: 'private' });
-if (out === null) process.exit(1);
-console.log(JSON.stringify(out.slice(0, 200)));
-" 2>/dev/null)" || ERR_MSG_FIELD="null"
-  case "$ERR_MSG_FIELD" in
-    *"
-"*) ERR_MSG_FIELD="null" ;; # embedded newline would corrupt the JSONL record
-    \"*\") ;; # single-line JSON string — safe to embed
-    *) ERR_MSG_FIELD="null" ;;
-  esac
-fi
-
-STEP_FIELD="null"
-[ -n "$FAILED_STEP" ] && STEP_FIELD="\"$(json_safe "$FAILED_STEP")\""
 
 # Integrity first: a non-numeric duration would splice raw text into the
 # JSON line ("duration_s":%s) and corrupt the whole JSONL stream — the range
@@ -282,7 +279,9 @@ INSTALL_FIELD="null"
 [ -n "$INSTALL_ID" ] && INSTALL_FIELD="\"$INSTALL_ID\""
 
 BROWSE_BOOL="false"
-[ "$USED_BROWSE" = "true" ] && BROWSE_BOOL="true"
+case "$USED_BROWSE" in
+  [Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|1) BROWSE_BOOL="true" ;;
+esac
 
 # Sanitize security fields — they're salted hashes and controlled enum values,
 # but apply json_safe() defensively. Domain is limited to 253 chars (RFC 1035).
@@ -328,15 +327,40 @@ case "$HARNESS_SESSION" in *[!0-9a-f]*|'') ;; *) [ ${#HARNESS_SESSION} -eq 16 ] 
 FROM_FIELD="null"
 if printf '%s' "$FROM_VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$'; then FROM_FIELD="\"$FROM_VERSION\""; fi
 
-printf '{"v":1,"ts":"%s","event_type":"%s","skill":"%s","session_id":"%s","gstack_version":"%s","os":"%s","arch":"%s","duration_s":%s,"outcome":"%s","error_class":%s,"error_message":%s,"failed_step":%s,"used_browse":%s,"sessions":%s,"installation_id":%s,"source":"%s","security_url_domain":%s,"security_payload_hash":%s,"security_confidence":%s,"security_layer":%s,"security_verdict":%s,"host":%s,"model_family":%s,"invoked":%s,"exit_reason":%s,"checks":%s,"routing":%s,"harness_session_id":%s,"from_version":%s,"upgrade_error":%s,"_repo_slug":"%s","_branch":"%s"}\n' \
+printf '{"v":1,"ts":"%s","event_type":"%s","skill":"%s","session_id":"%s","gstack_version":"%s","os":"%s","arch":"%s","duration_s":%s,"outcome":"%s","error_class":%s,"used_browse":%s,"sessions":%s,"installation_id":%s,"source":"%s","security_url_domain":%s,"security_payload_hash":%s,"security_confidence":%s,"security_layer":%s,"security_verdict":%s,"host":%s,"model_family":%s,"invoked":%s,"exit_reason":%s,"checks":%s,"routing":%s,"harness_session_id":%s,"from_version":%s,"upgrade_error":%s,"_repo_slug":"%s","_branch":"%s"}\n' \
   "$TS" "$EVENT_TYPE" "$SKILL" "$SESSION_ID" "$GSTACK_VERSION" "$OS" "$ARCH" \
-  "$DUR_FIELD" "$OUTCOME" "$ERR_FIELD" "$ERR_MSG_FIELD" "$STEP_FIELD" \
+  "$DUR_FIELD" "$OUTCOME" "$ERR_FIELD" \
   "$BROWSE_BOOL" "${SESSIONS:-1}" \
   "$INSTALL_FIELD" "$SOURCE" \
   "$SEC_DOMAIN_FIELD" "$SEC_HASH_FIELD" "$SEC_CONF_FIELD" "$SEC_LAYER_FIELD" "$SEC_VERDICT_FIELD" \
   "$HOST_FIELD" "$MODEL_FIELD" "$INVOKED_FIELD" "$EXIT_FIELD" "$CHECKS_FIELD" "$ROUTING_FIELD" \
   "$HSESS_FIELD" "$FROM_FIELD" "$UPGRADE_ERR_FIELD" \
   "$REPO_SLUG" "$BRANCH" >> "$JSONL_FILE" 2>/dev/null || true
+
+# Local-only run-manifest sidecar (0600, never read or uploaded by gstack-telemetry-sync).
+# Joins locally to skill-usage.jsonl via session_id, and by
+# head/pr/prompt_sha/manifest_sha, using the shared lib/run-manifest.ts contract.
+if [ -n "$HAS_MANIFEST_FLAG" ]; then
+  MANIFEST_FILE="$ANALYTICS_DIR/run-manifests.jsonl"
+  printf '%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s' \
+    "$TS" "$SKILL" "$SESSION_ID" "$PROMPT_SHA" "$RESOLVED_MODEL" "$BASE_SHA" "$COST_USD" "$ISSUE_ID" "$PR_NUM" "$HEAD_SHA" \
+    | GSTACK_LIB_DIR="$SCRIPT_DIR/../lib" GSTACK_MANIFEST_FILE="$MANIFEST_FILE" bun --no-env-file --config="${GSTACK_BUN_CONFIG:-/dev/null}" --tsconfig-override="${GSTACK_BUN_CONFIG:-/dev/null}" -e '
+const { appendTelemetryRunManifest } = await import(process.env.GSTACK_LIB_DIR + "/run-manifest.ts");
+const parts = (await Bun.stdin.text()).split("\0");
+appendTelemetryRunManifest(process.env.GSTACK_MANIFEST_FILE!, {
+  ts: parts[0] ?? "",
+  skill: parts[1] ?? "",
+  session_id: parts[2] || undefined,
+  prompt_sha: parts[3] || undefined,
+  resolved_model: parts[4] || undefined,
+  base_sha: parts[5] || undefined,
+  cost_usd: parts[6] || undefined,
+  issue_id: parts[7] || undefined,
+  pr: parts[8] || undefined,
+  head: parts[9] || undefined,
+});
+' 2>/dev/null || true
+fi
 
 # ─── Trigger sync if tier is not off ─────────────────────────
 SYNC_CMD="$GSTACK_DIR/bin/gstack-telemetry-sync"

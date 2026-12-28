@@ -12,8 +12,9 @@
  * Bumping Bun: change every surface in one commit; this test names each one.
  *
  * E1: bin/gstack-bun-version.sh is the one source setup and the auto-updater
- * read. Its tested version is the CI pin, engines.bun's lower bound, setup's
- * install hint and README's requirement; its floor (1.3.3) is the security
+ * read. Its install default is the CI pin; its tested version is the supported
+ * minimum: engines.bun's lower bound, setup's install hint and README's
+ * requirement; its floor (1.3.3) is the security
  * boundary below which the no-autoload compile flags are silently ignored.
  */
 import { describe, expect, test } from 'bun:test';
@@ -32,7 +33,7 @@ interface Pin {
   job?: string;
 }
 
-/** The one job that runs on GSTACK_BUN_DEFAULT instead of the minimum (plan A-g). */
+/** The one job that also runs on the supported minimum, GSTACK_BUN_TESTED. */
 const DEFAULT_BUN_JOB = 'quick-bun-default';
 
 function collectPins(): Pin[] {
@@ -77,7 +78,7 @@ function collectPins(): Pin[] {
 }
 
 describe('bun version pins', () => {
-  test('every CI surface pins the same bun version (the install-default job aside)', () => {
+  test('every CI surface pins the same bun version (the job that also runs the minimum aside)', () => {
     const pins = collectPins().filter(p => p.job !== DEFAULT_BUN_JOB);
     // Sanity: the scan found the known surfaces (a regex rot that finds
     // nothing must fail loudly, not vacuously pass).
@@ -104,48 +105,126 @@ describe('bun version pins', () => {
   });
 });
 
-function bunVersionsFile(): { floor: string; tested: string; installDefault: string; verified: string[] } {
+function bunVersionsFile(): { floor: string; tested: string; installDefault: string; verified: string[]; targets: string[] } {
   const src = fs.readFileSync(path.join(ROOT, 'bin', 'gstack-bun-version.sh'), 'utf-8');
   return {
     floor: src.match(/^GSTACK_BUN_FLOOR="([^"]+)"$/m)?.[1] ?? '<no GSTACK_BUN_FLOOR>',
     tested: src.match(/^GSTACK_BUN_TESTED="([^"]+)"$/m)?.[1] ?? '<no GSTACK_BUN_TESTED>',
     installDefault: src.match(/^GSTACK_BUN_DEFAULT="([^"]+)"$/m)?.[1] ?? '<no GSTACK_BUN_DEFAULT>',
     verified: (src.match(/^GSTACK_BUN_VERIFIED="([^"]+)"$/m)?.[1] ?? '').split(/\s+/).filter(Boolean),
+    targets: (src.match(/^GSTACK_BUN_TARGETS="([^"]+)"$/m)?.[1] ?? '').split(/\s+/).filter(Boolean),
   };
 }
 
-// Plan A2/A-g: the Capy install default is separate from the floor. It must be
-// a verified archive at or above the minimum, and exactly one CI job (the
-// quick free tier) runs on it so the default Bun is never untested.
+// Plan A2/A-g + B1: the install default is separate from the floor. It must be
+// a verified archive at or above the minimum across macOS, Linux, and Windows.
+// CI runs on it, and one CI job also runs the launch and hook tests on the
+// minimum so neither is untested.
 describe('install default Bun (A2, A-g)', () => {
-  const { tested, installDefault, verified } = bunVersionsFile();
+  const { tested, installDefault, verified, targets } = bunVersionsFile();
   test('GSTACK_BUN_DEFAULT is a verified archive and not below the supported minimum', () => {
     expect(verified).toContain(installDefault);
     expect(verified).toContain(tested);
     expect(Bun.semver.order(installDefault, tested)).toBeGreaterThanOrEqual(0);
   });
-  test('every verified version has a SHA-256 for each target the Capy installer downloads', () => {
+  test('every verified version has a distinct SHA-256 for every macOS, Linux, and Windows target', () => {
+    for (const required of ['darwin-aarch64', 'darwin-x64', 'linux-x64', 'linux-x64-baseline', 'linux-aarch64', 'windows-x64']) {
+      expect(targets).toContain(required);
+    }
+    const seen = new Map<string, string>();
     for (const version of verified) {
-      const r = spawnSync('bash', ['-c', `. "${path.join(ROOT, 'bin', 'gstack-bun-version.sh')}" && for t in linux-x64 linux-x64-baseline linux-aarch64; do gstack_bun_archive_sha256 "$t" "$1" || exit 1; done`, 'bash', version], { encoding: 'utf-8', timeout: 10_000 });
+      const r = spawnSync(
+        'bash',
+        ['-c', `. "${path.join(ROOT, 'bin', 'gstack-bun-version.sh')}" && for t in $GSTACK_BUN_TARGETS; do h=$(gstack_bun_archive_sha256 "$t" "$1") || exit 1; printf '%s %s\n' "$t" "$h"; done`, 'bash', version],
+        { encoding: 'utf-8', timeout: 10_000 },
+      );
       expect(r.status, `Bun ${version}: ${r.stderr}`).toBe(0);
-      expect(r.stdout.trim().split('\n').filter(line => /^[0-9a-f]{64}$/.test(line)), `Bun ${version}`).toHaveLength(3);
+      const rows = r.stdout.trim().split('\n').filter(Boolean);
+      expect(rows, `Bun ${version}`).toHaveLength(targets.length);
+      for (const row of rows) {
+        const [target, hash] = row.split(' ');
+        expect(hash, `Bun ${version} ${target}`).toMatch(/^[0-9a-f]{64}$/);
+        expect(seen.get(hash), `duplicate SHA-256 for ${version}/${target} and ${seen.get(hash)}`).toBeUndefined();
+        seen.set(hash, `${version}/${target}`);
+      }
+    }
+    const unknown = spawnSync(
+      'bash',
+      ['-c', `. "${path.join(ROOT, 'bin', 'gstack-bun-version.sh')}" && ! gstack_bun_archive_sha256 darwin-arm64 && ! gstack_bun_archive_sha256 freebsd-x64 && ! gstack_bun_archive_sha256 linux-riscv64`, 'bash'],
+      { encoding: 'utf-8', timeout: 10_000 },
+    );
+    expect(unknown.status, unknown.stderr).toBe(0);
+    expect(unknown.stdout).toBe('');
+  });
+  test('gstack_bun_target maps macOS, Linux, and Windows hosts to verified targets and rejects unsupported platforms', () => {
+    const cases: Array<[string[], string | null]> = [
+      [['Darwin', 'arm64'], 'darwin-aarch64'],
+      [['Darwin', 'aarch64'], 'darwin-aarch64'],
+      [['Darwin', 'x86_64', '1'], 'darwin-x64'],
+      [['Darwin', 'x86_64', '0'], 'darwin-x64-baseline'],
+      [['Linux', 'x86_64', '1'], 'linux-x64'],
+      [['Linux', 'x86_64', '0'], 'linux-x64-baseline'],
+      [['Linux', 'aarch64'], 'linux-aarch64'],
+      [['Linux', 'arm64'], 'linux-aarch64'],
+      [['MINGW64_NT-10.0', 'x86_64', '1'], 'windows-x64'],
+      [['MSYS_NT-10.0', 'x86_64', '0'], 'windows-x64-baseline'],
+      [['CYGWIN_NT-10.0', 'x86_64', '1'], 'windows-x64'],
+      [['Windows_NT', 'amd64', '1'], 'windows-x64'],
+      [['FreeBSD', 'x86_64'], null],
+      [['Darwin', 'i386'], null],
+      [['Linux', 'riscv64'], null],
+      [['MINGW64_NT-10.0', 'arm64'], null],
+    ];
+    for (const [args, want] of cases) {
+      const r = spawnSync(
+        'bash',
+        ['-c', `. "${path.join(ROOT, 'bin', 'gstack-bun-version.sh')}" && gstack_bun_target "$@"`, 'bash', ...args],
+        { encoding: 'utf-8', timeout: 10_000 },
+      );
+      if (want === null) {
+        expect(r.status, `expected unsupported for ${args.join(' ')}`).not.toBe(0);
+        expect(r.stdout.trim()).toBe('');
+      } else {
+        expect(r.status, `${args.join(' ')}: ${r.stderr}`).toBe(0);
+        expect(r.stdout.trim()).toBe(want);
+        expect(targets).toContain(want);
+      }
     }
   });
-  test('one CI job runs the quick free tier on GSTACK_BUN_DEFAULT, and the free-tests aggregate requires it', () => {
-    const onDefault = collectPins().filter(p => p.job === DEFAULT_BUN_JOB);
-    expect(onDefault.map(p => p.version)).toEqual([installDefault]);
+  test.skipIf(process.platform === 'win32')('gstack_bun_target rejects musl under set -o pipefail even when ldd --version exits 1', () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-bun-musl-'));
+    try {
+      const fakeBin = path.join(base, 'bin');
+      fs.mkdirSync(fakeBin);
+      fs.writeFileSync(path.join(fakeBin, 'uname'), '#!/usr/bin/env bash\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n', { mode: 0o755 });
+      fs.writeFileSync(path.join(fakeBin, 'ldd'), '#!/usr/bin/env bash\necho "musl libc (x86_64)" >&2\nexit 1\n', { mode: 0o755 });
+      const r = spawnSync(
+        'bash',
+        ['-o', 'pipefail', '-c', `. "${path.join(ROOT, 'bin', 'gstack-bun-version.sh')}" && gstack_bun_target`],
+        { encoding: 'utf-8', env: { PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}` }, timeout: 10_000 },
+      );
+      expect(r.status).not.toBe(0);
+      expect(r.stdout.trim()).toBe('');
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+  test('one CI job runs the quick free tier on GSTACK_BUN_DEFAULT and the launch tests on the minimum, and the free-tests aggregate requires it', () => {
+    const inJob = collectPins().filter(p => p.job === DEFAULT_BUN_JOB);
+    expect(inJob.map(p => p.version)).toEqual([installDefault, tested]);
     const workflow = Bun.YAML.parse(fs.readFileSync(path.join(WORKFLOWS_DIR, 'free-tests.yml'), 'utf-8')) as { jobs: Record<string, { needs?: string[]; steps: { run?: string }[] }> };
     expect(workflow.jobs[DEFAULT_BUN_JOB].steps.some(step => step.run?.includes('bun run test:quick'))).toBe(true);
+    expect(workflow.jobs[DEFAULT_BUN_JOB].steps.at(-1)?.run).toContain('test/bun-isolation-launch.test.ts');
     expect(workflow.jobs['free-tests'].needs).toContain(DEFAULT_BUN_JOB);
   });
 });
 
 describe('Bun requirement surfaces agree (E1)', () => {
-  const { floor, tested } = bunVersionsFile();
+  const { floor, tested, installDefault } = bunVersionsFile();
 
-  test('tested version == every CI pin (the install-default job aside) == engines.bun lower bound; floor sits below it', () => {
+  test('install default == every CI pin (the job that also runs the minimum aside); tested version == engines.bun lower bound; floor sits below it', () => {
     const ciVersions = [...new Set(collectPins().filter((p) => p.job !== DEFAULT_BUN_JOB).map((p) => p.version))];
-    expect(ciVersions).toEqual([tested]);
+    expect(ciVersions).toEqual([installDefault]);
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf-8'));
     expect(pkg.engines?.bun).toBe(`>=${tested}`);
     expect(floor).toBe('1.3.3');
@@ -181,7 +260,8 @@ describe('Bun requirement surfaces agree (E1)', () => {
   test('the Capy installer\'s linux-x64 archive checksum is the one Dockerfile.ci verifies', () => {
     const src = fs.readFileSync(path.join(ROOT, 'bin', 'gstack-bun-version.sh'), 'utf-8');
     const dockerfile = fs.readFileSync(path.join(ROOT, '.github', 'docker', 'Dockerfile.ci'), 'utf-8');
-    const shSha = src.match(/^\s*linux-x64\) echo ([0-9a-f]{64}) ;;$/m)?.[1];
+    const { installDefault } = bunVersionsFile();
+    const shSha = src.split(`\n    ${installDefault}) case`)[1]?.match(/^\s*linux-x64\) echo ([0-9a-f]{64}) ;;$/m)?.[1];
     const dockerSha = dockerfile.match(/bun_target=linux-x64; bun_sha256=([0-9a-f]{64})/)?.[1];
     expect(shSha, 'gstack_bun_archive_sha256 linux-x64').toBeDefined();
     expect(shSha).toBe(dockerSha);

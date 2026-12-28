@@ -37,9 +37,13 @@
  *   spec-carve-shape        — skeleton STOP-reads the section; heavy body moved    [both]
  */
 import { describe, test, expect } from 'bun:test';
+import { spawnSync } from 'child_process';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { expectMentions } from './helpers/prompt-structure';
+import { generateSpecWorker } from '../scripts/resolvers/coordinator-contract';
+import type { TemplateContext } from '../scripts/resolvers/types';
 
 const ROOT = path.resolve(import.meta.dir, '..');
 
@@ -139,24 +143,8 @@ describe('/spec quality gate fallback (carved: gate-and-file section)', () => {
 });
 
 describe('/spec fail-closed redaction (shared engine)', () => {
-  test('the full taxonomy (with secret prefixes) lives in the generated /cso doc', () => {
-    // cso is carved — the Secrets Archaeology prose + prefixes moved into
-    // sections/audit-phases.md; read the skeleton+sections union.
-    const csoDir = path.join(ROOT, 'cso');
-    let cso = fs.readFileSync(path.join(csoDir, 'SKILL.md'), 'utf-8');
-    const secDir = path.join(csoDir, 'sections');
-    if (fs.existsSync(secDir)) {
-      for (const f of fs.readdirSync(secDir).sort()) {
-        if (f.endsWith('.md') && !f.endsWith('.md.tmpl')) cso += '\n' + fs.readFileSync(path.join(secDir, f), 'utf-8');
-      }
-    }
-    expect(cso).toContain('AKIA');
-    expect(cso).toMatch(/ghp_|gho_|ghs_/);
-    expect(cso).toContain('sk-ant-');
-    expect(cso).toContain('BEGIN');
-  });
   test('/spec points to the full taxonomy without inlining the catalog', () => {
-    expect(SEC_GEN).toMatch(/Full taxonomy.*lib\/redact-patterns\.ts|\/cso/);
+    expect(SEC_GEN).toMatch(/Full taxonomy.*lib\/redact-patterns\.ts/);
     expect(SEC_GEN).toMatch(/~30 secret\/PII\/legal patterns/);
   });
   test('redaction routes through the shared gstack-redact bin, not inline regex', () => {
@@ -196,8 +184,39 @@ describe('/spec redaction at every sink (scan-at-sink, carved: gate-and-file sec
     expect(scanIdx).toBeGreaterThan(-1);
     expect(archIdx).toBeGreaterThan(scanIdx);
   });
+  test('text for pasting into a public issue and a shared archive get the full scan, not the reviewer one', () => {
+    const paste = SEC_GEN.slice(SEC_GEN.indexOf('If `gh` is not available'), SEC_GEN.indexOf('**Filing into another repository'));
+    expect(paste.indexOf('gstack-redact --from-file')).toBeGreaterThan(-1);
+    expect(paste.indexOf('gstack-redact --from-file')).toBeLessThan(paste.indexOf('issues/new'));
+    expect(paste).not.toContain('--secrets-only');
+    expect(paste.replace(/\s+/g, ' ')).toContain('Any other exit, or a report that is not complete JSON with a `findings` list: stop and show nothing for pasting.');
+    expect(SEC_GEN.indexOf('with or without `gh`')).toBeLessThan(SEC_GEN.indexOf('If `gh` is available and authenticated'));
+    const archive = SEC_GEN.slice(SEC_GEN.indexOf('Re-scan before archiving'), SEC_GEN.indexOf('ARCHIVE_PATH.tmp'));
+    expect(/`[^`]*gstack-redact --from-file[^`]*`/.exec(archive)![0]).not.toContain('--secrets-only');
+    expect(archive).toContain('`--sync-archive`, which shares the archive');
+  });
   test('D2: sanitized body lands in the archive', () => {
     expect(SEC_GEN).toMatch(/sanitized body[\s\S]{0,200}\$REDACT_FILE/i);
+  });
+  test('documents cross-repository filing via GH_REPO, exit 3 fallback, and Capy HOST_PUBLISH hand-off', () => {
+    for (const content of [SEC_TMPL, SEC_GEN]) {
+      const flat = content.replace(/\s+/g, ' ');
+      expect(flat).toContain('GH_REPO=<owner>/<repo>');
+      expect(flat).toContain('gh repo set-default');
+      expect(flat).toContain('--repo-visibility public');
+      expect(flat).toContain('exit `3`');
+      expect(flat).toContain('HOST_PUBLISH:');
+      expect(flat).toContain('GSTACK_CAPY=1');
+      expect(flat).toContain('without calling `gh` to write');
+      expect(flat).toContain('gh repo view');
+      expect(flat).toContain('GitLab-origin checkout');
+      expect(flat).toContain('Closes <owner>/<repo>#<number>');
+      expect(flat).toContain('*HOST_PUBLISH:*)');
+      expect(flat).toContain('ISSUE_URL="<url>"');
+      expect(flat).toContain('[ "$ISSUE_REPO" = "$ORIGIN_REPO" ]');
+      expect(flat).toContain('public-repo exposure');
+      expect(flat).toContain('keep the same `GH_REPO=<owner>/<repo>` on any `--confirm <token>` rerun');
+    }
   });
 });
 
@@ -220,6 +239,13 @@ describe('/spec Phase 4.5a semantic content review (carved: gate-and-file sectio
   test('emits a structurally-testable SEMANTIC_REVIEW marker', () => {
     expect(SEC_TMPL).toMatch(/SEMANTIC_REVIEW: clean/);
     expect(SEC_TMPL).toMatch(/SEMANTIC_REVIEW: flagged/);
+  });
+  test('flagged wording is asked about before the issue is filed, not before the outside reviewer', () => {
+    const ask = SEC_GEN.indexOf('If Phase 4.5a printed `SEMANTIC_REVIEW: flagged`, ask before filing');
+    expect(ask).toBeGreaterThan(SEC_GEN.indexOf('**Scoring outcomes:**'));
+    expect(SEC_GEN.indexOf('gstack-post issue-create --title-file "$TITLE_FILE"')).toBeGreaterThan(ask);
+    expect(SEC_GEN.slice(ask, ask + 400)).toContain('option B is disabled');
+    expect(SEC_GEN.slice(0, ask)).not.toContain('acknowledge and proceed, C) cancel');
   });
   test('lists all five semantic categories', () => {
     expect(SEC_TMPL).toMatch(/Unannounced internal strategy/i);
@@ -396,5 +422,73 @@ describe('/spec carve shape (skeleton routes to gate-and-file; heavy body moved)
     expectMentions(TMPL, [['before', 'self-check', 'section']], 'TMPL');
     const selfCheckIdx = TMPL.indexOf('## Section self-check');
     expect(TMPL.indexOf('## Handoff')).toBeLessThan(selfCheckIdx);
+  });
+});
+
+describe('/spec converse-requirement check (How to Ask Questions)', () => {
+  const CONVERSE_BULLET =
+    '- **Check the converse on one-way rules:** On "only when X" / "if X then Y" rules, ask if the reverse holds: when X is true, must Y happen, or would doing nothing vacuously satisfy the rule? Raise a question + vacuous counterexample if underspecified; skip and never rewrite to iff when other gates or one-way discretion are explicit.';
+
+  function howToAskSection(doc: string): string {
+    const start = doc.indexOf('## How to Ask Questions');
+    expect(start).toBeGreaterThan(-1);
+    const end = doc.indexOf('\n## ', start + 1);
+    return end === -1 ? doc.slice(start) : doc.slice(start, end);
+  }
+
+  test('skeleton template and generated SKILL.md place the converse-check bullet right after Call out assumptions explicitly', () => {
+    for (const doc of [TMPL, GEN]) {
+      const section = howToAskSection(doc);
+      expect(section).toContain(CONVERSE_BULLET);
+      const assumptionsIdx = section.indexOf('- **Call out assumptions explicitly.**');
+      const converseIdx = section.indexOf(CONVERSE_BULLET);
+      const referenceIdx = section.indexOf('- **Reference specific code when you can.**');
+      expect(assumptionsIdx).toBeGreaterThan(-1);
+      expect(converseIdx).toBeGreaterThan(assumptionsIdx);
+      expect(referenceIdx).toBeGreaterThan(converseIdx);
+    }
+  });
+
+  test('/spec stays outside the default core pack (zero core context overhead)', () => {
+    const packs = JSON.parse(
+      fs.readFileSync(path.join(ROOT, 'packs', 'skill-packs.json'), 'utf-8'),
+    ) as { packs: { core: { skills: string[] } } };
+    expect(packs.packs.core.skills).not.toContain('spec');
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('/spec --execute worker settings', () => {
+  const spawnWorker = (host: 'claude' | 'codex') => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-worker-'));
+    try {
+      fs.writeFileSync(path.join(dir, 'spec.md'), '# the spec\n');
+      fs.writeFileSync(path.join(dir, 'claude'), '#!/bin/sh\necho "ARGS: $*"\ncat\n', { mode: 0o755 });
+      const start = SEC_TMPL.indexOf('CONTRACT=$(');
+      const lines = SEC_TMPL.slice(start, SEC_TMPL.indexOf('```', start))
+        .replace(/\{\{SPEC_WORKER:(\w+)\}\}/g, (_, part) => generateSpecWorker({ host } as TemplateContext, [part]))
+        .replaceAll('~/.claude/skills/gstack', ROOT);
+      const run = spawnSync('bash', ['-c', `${lines}\nwait`], {
+        encoding: 'utf-8', timeout: 30_000,
+        env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, ARCHIVE_PATH: path.join(dir, 'spec.md'), SPAWN_PATH: dir },
+      });
+      expect(run.status, run.stderr).toBe(0);
+      return run.stdout;
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  test('started from Claude Code, the worker runs as before', () => {
+    const out = spawnWorker('claude');
+    expect(out).toContain('ARGS: -p\n# the spec\n\n\n## Coordinator contract');
+    expect(out).not.toContain('settings');
+  });
+
+  test('started from another tool, the worker loads only the user settings and is told what that leaves out', () => {
+    const out = spawnWorker('codex');
+    expect(out).toContain('ARGS: -p --setting-sources user\n# the spec\n\n\n## Coordinator contract');
+    expect(out).toContain('read CLAUDE.md and AGENTS.md in this folder');
+    expect(out).toContain('Do not say or suggest that the work is done');
+    expect(out).toContain('~/.claude/settings.json');
   });
 });

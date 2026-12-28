@@ -41,16 +41,11 @@ export const PERIODIC_CI_EXCLUDE: Record<string, { reason: string; tracking: str
  * one-case check stays strict for every planned case. Pinned by
  * test/periodic-exclude-policy.test.ts.
  */
-export const CASE_CI_EXCLUDE: Record<string, { reason: string; tracking: string }> = {
-  'test/skill-e2e-design.test.ts#design-review-fix': {
-    reason: '/design-review drives the Aside browser; CI runners are Linux without Aside, so the case registers test.skip("needs Aside")',
-    tracking: 'TODOS.md "CI-unrunnable paid evals" (re-entry: the CLI/device is available in the CI image; review by 2026-12-28)',
-  },
-};
+export const CASE_CI_EXCLUDE: Record<string, { reason: string; tracking: string }> = {};
 
 /**
  * Paid-eval verdict policy, pre-registered (v1 approved 2026-09-29; v2
- * approved 2026-10-04, D1 of docs/test-audit-2026-10.md; v3 approved
+ * approved 2026-10-04, D1 of docs/archive/test-audit-2026-10.md; v3 approved
  * 2026-10-06, the judge median gate). Frozen before the
  * census: any change after seeing census results needs Garry's re-approval
  * and a fresh census, and bumps `version` (every trial record carries it as

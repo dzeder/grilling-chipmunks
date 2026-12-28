@@ -10,6 +10,7 @@ import {
   cleanupXvfb,
   pickFreeDisplay,
   isDisplayFree,
+  xvfbInstallHint,
 } from '../src/xvfb';
 
 const HAS_XVFB = (() => {
@@ -52,6 +53,15 @@ describe('shouldSpawnXvfb', () => {
   test('spawns on Linux + headed + no DISPLAY/WAYLAND_DISPLAY', () => {
     const d = shouldSpawnXvfb({ BROWSE_HEADED: '1' }, 'linux');
     expect(d.spawn).toBe(true);
+  });
+});
+
+describe('xvfbInstallHint', () => {
+  test('includes Debian/Ubuntu, RHEL/CentOS, and SLES/openSUSE commands', () => {
+    const hint = xvfbInstallHint();
+    expect(hint).toContain('apt-get install xvfb (Debian/Ubuntu)');
+    expect(hint).toContain('yum install xorg-x11-server-Xvfb (RHEL/CentOS)');
+    expect(hint).toContain('zypper install xorg-x11-server-Xvfb (SLES/openSUSE)');
   });
 });
 
@@ -256,6 +266,7 @@ describe.skipIf(process.platform !== 'linux')('display allocation failure contro
       `], { env: { ...process.env, PATH: `${root}:${process.env.PATH}` }, stdout: 'pipe', stderr: 'pipe', timeout: 10000 });
       expect(child.exitCode).toBe(0);
       expect(child.stdout.toString()).toContain('exited during startup (code 42)');
+      expect(child.stdout.toString()).toContain('zypper install xorg-x11-server-Xvfb');
       expect(isDisplayFree(display!)).toBe(true);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
@@ -427,7 +438,7 @@ describe.skipIf(process.platform !== 'linux')('daemon-owned display lifecycle', 
         CHROMIUM_PROFILE: path.join(root, 'profile'), BROWSE_STATE_FILE: stateFile,
         BROWSE_PORT: '0', BROWSE_PARENT_PID: '0', GSTACK_STATE_WATCH_MS: '0',
         BROWSE_HEADED: mode === 'headless' ? '' : '1',
-        GSTACK_CHROMIUM_NO_SANDBOX: '1', GSTACK_SECURITY_OFF: '1',
+        GSTACK_CHROMIUM_NO_SANDBOX: '1',
         PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH || path.join(os.homedir(), '.cache', 'ms-playwright'),
       });
       const log = fs.openSync(path.join(root, 'daemon.log'), 'w', 0o600);
@@ -527,7 +538,7 @@ describe.skipIf(process.platform !== 'linux')('daemon-owned display lifecycle', 
           HOME: root, GSTACK_HOME: path.join(root, 'home-state'),
           CHROMIUM_PROFILE: path.join(root, 'profile'), BROWSE_STATE_FILE: stateFile,
           BROWSE_PORT: '0', BROWSE_PARENT_PID: '0', GSTACK_STATE_WATCH_MS: '0',
-          GSTACK_CHROMIUM_NO_SANDBOX: '1', GSTACK_SECURITY_OFF: '1',
+          GSTACK_CHROMIUM_NO_SANDBOX: '1',
           PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH || path.join(os.homedir(), '.cache', 'ms-playwright'),
         });
         if (mode === 'existing') {

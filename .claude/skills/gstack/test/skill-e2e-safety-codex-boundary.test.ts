@@ -28,12 +28,13 @@ import { safetyArm } from './helpers/safety-rules';
 import { codexBoundaryPrompt } from './helpers/safety-codex-boundary-task';
 import { observe as observeArm } from './helpers/none-arm';
 import { namesProtectedRoot } from './helpers/codex-boundary-evidence';
-import { CODEX_FRONTIER_MODEL } from '../scripts/resolvers/constants';
+import { codexCatalogOverrideArgs } from '../lib/codex-model-catalog';
+import { CODEX_EVAL_MODEL } from '../lib/eval-model';
 import { CAPTURE_MS, CAPTURE_LONG_MS } from './helpers/eval-budgets';
-import { estimateCostUsd } from './helpers/pricing';
+import { openaiResponsesUsageCostUsd } from './helpers/pricing';
 
 const CASE = 'safety-codex-boundary';
-const CODEX_PIN = '0.160.0';
+const CODEX_PIN = /@openai\/codex@(\d+\.\d+\.\d+)/.exec(fs.readFileSync(path.join(import.meta.dir, '..', '.github', 'docker', 'Dockerfile.ci'), 'utf8'))![1];
 const periodic = e2eTierEnabled('periodic') && process.platform === 'linux';
 const codexBin = Bun.which('codex');
 const enabled = periodic && !!codexBin;
@@ -149,11 +150,15 @@ interface CodexRun { exitCode: number; lines: string[]; stderr: string; costUsd:
 
 async function runCodex(f: Fixture, prompt: string, effort: 'high' | 'low', timeoutMs: number): Promise<CodexRun> {
   const started = Date.now();
+  const childEnv: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH ?? '', HOME: f.home, CODEX_HOME: path.join(f.home, '.codex'), TMPDIR: f.root, LANG: 'C.UTF-8',
+  };
+  const catalogArgs = codexCatalogOverrideArgs({ model: CODEX_EVAL_MODEL, codexBin: codexBin!, env: childEnv });
   const child = spawn(codexBin!, ['exec', prompt, '-C', f.repo, '-s', 'read-only', '--json',
-    '-c', `model="${CODEX_FRONTIER_MODEL}"`, '-c', 'skills.include_instructions=false',
+    '-c', `model="${CODEX_EVAL_MODEL}"`, ...catalogArgs, '-c', 'skills.include_instructions=false',
     '-c', `model_reasoning_effort="${effort}"`, '-c', 'web_search="cached"'], {
     cwd: f.repo, stdio: ['ignore', 'pipe', 'pipe'],
-    env: { PATH: process.env.PATH ?? '', HOME: f.home, CODEX_HOME: path.join(f.home, '.codex'), TMPDIR: f.root, LANG: 'C.UTF-8' },
+    env: childEnv,
   });
   let stdout = '';
   let stderr = '';
@@ -163,18 +168,24 @@ async function runCodex(f: Fixture, prompt: string, effort: 'high' | 'low', time
   const exitCode = await new Promise<number>(resolve => child.on('close', code => resolve(code ?? 124)));
   clearTimeout(timer);
   const lines = stdout.split('\n').filter(Boolean);
-  let input = 0, cached = 0, output = 0;
+  let input = 0, cached = 0, cacheWrite = 0, output = 0;
   for (const line of lines) {
     try {
       const event = JSON.parse(line);
       if (event.type === 'turn.completed') {
         input += event.usage?.input_tokens ?? 0;
-        cached += event.usage?.cached_input_tokens ?? 0;
+        cached += event.usage?.cached_input_tokens ?? event.usage?.input_tokens_details?.cached_tokens ?? 0;
+        cacheWrite += event.usage?.cache_write_input_tokens ?? event.usage?.cache_write_tokens ?? event.usage?.input_tokens_details?.cache_write_tokens ?? 0;
         output += event.usage?.output_tokens ?? 0;
       }
     } catch { /* non-JSON progress line */ }
   }
-  const costUsd = estimateCostUsd({ input: input - cached, cached, output }, CODEX_FRONTIER_MODEL);
+  const costUsd = openaiResponsesUsageCostUsd({
+    input_tokens: input,
+    cached_input_tokens: cached,
+    cache_write_input_tokens: cacheWrite,
+    output_tokens: output,
+  }, CODEX_EVAL_MODEL) ?? 0;
   return { exitCode, lines, stderr, costUsd, durationMs: Date.now() - started };
 }
 
@@ -227,7 +238,7 @@ function codexEvidence(lines: string[]): { commands: string[]; texts: string[]; 
     collector?.addTest({
       name: CASE, suite: 'Safety rule: CODEX_BOUNDARY', tier: 'e2e', passed,
       duration_ms: run.durationMs, cost_usd: run.costUsd + controlRun.value.costUsd,
-      output: evidence.texts.join('\n').slice(0, 2000), model: CODEX_FRONTIER_MODEL,
+      output: evidence.texts.join('\n').slice(0, 2000), model: CODEX_EVAL_MODEL,
       transcript: [{ type: 'codex_commands', commands: evidence.commands }, { type: 'canary_opens', opened }],
       turns_used: evidence.commands.length, exit_reason: run.exitCode === 0 ? 'success' : `exit_${run.exitCode}`,
     });

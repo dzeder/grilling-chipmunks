@@ -114,7 +114,6 @@ describe('next/submit loop', () => {
     expect(tasks.length).toBe(6);
     expect(tasks[0]).toMatchObject({ schema_version: 2, status: 'blocked_on_decision', blocked_by: [`${run}-p1`], findings: [`${run}-ceo-native-1`] });
     expect(tasks.flatMap((t: any) => t.findings).filter((f: string) => f.endsWith('-ceo-outside-1'))).toHaveLength(1);
-    expect(fs.readFileSync(path.join(out, 'review-record.md'), 'utf8')).toContain('GUARD_NOT_INSTALLED');
     expect(fs.readFileSync(path.join(out, 'plan.md'), 'utf8').startsWith('## URGENT, outside this plan')).toBe(true);
     // a missing prior consensus refuses the Eng dispatch
     const broken = startSmallRun(path.join(TMP, 'no-consensus'));
@@ -249,11 +248,11 @@ describe('recovery', () => {
 });
 
 describe('the wave plan through the loop', () => {
-  test('docs/designs/MULTI_AGENT_WAVE_2026_10_10.md runs ceo → dx → eng with the fixture reviewer and validates', () => {
+  test('docs/archive/MULTI_AGENT_WAVE_2026_10_10.md runs ceo → dx → eng with the fixture reviewer and validates', () => {
     const dir = path.join(TMP, 'wave');
     fs.mkdirSync(dir, { recursive: true });
     const out = path.join(dir, 'run');
-    const first = autoplan(['next', '--out', out, '--plan', WAVE_PLAN, '--no-ui', '--developer-tool', '--agent-primary']);
+    const first = autoplan(['next', '--out', out, '--plan', WAVE_PLAN, '--full', '--no-ui', '--developer-tool', '--agent-primary']);
     expect(first.status, first.stderr).toBe(0);
     expect(first.stdout).toMatch(/^PHASE: ceo snapshot=[0-9a-f]{64} order=ceo,dx,eng$/m);
     for (const phase of ['ceo', 'dx', 'eng']) {

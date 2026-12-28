@@ -1,4 +1,4 @@
-#!/usr/bin/env -S bun --no-env-file --config=/dev/null
+#!/usr/bin/env -S bun --no-env-file --config=/dev/null --tsconfig-override=/dev/null
 /**
  * make-pdf CLI — argv parse, dispatch, exit.
  *
@@ -13,7 +13,8 @@
 
 import { COMMANDS } from "./commands";
 import { ExitCode, BrowserUnavailableError } from "./types";
-import type { GenerateOptions, PreviewOptions } from "./types";
+import type { GenerateOptions, PreviewOptions, Style } from "./types";
+import { STYLES } from "./style-swiss";
 
 interface ParsedArgs {
   command: string;
@@ -85,8 +86,14 @@ function printUsage(): void {
   lines.push("                            html = single self-contained file, no network refs.");
   lines.push("                            docx = content fidelity, diagrams as PNG.");
   lines.push("");
+  lines.push("Look:");
+  lines.push("  --style swiss|plain       swiss (default): bold Swiss layout, black heading bars,");
+  lines.push("                            red accents, a left field for sub-headings.");
+  lines.push("                            plain: the look before swiss, unchanged.");
+  lines.push("");
   lines.push("Page layout:");
-  lines.push("  --margins <dim>           All four margins (default: 1in). in, pt, cm, mm.");
+  lines.push("  --margins <dim>           All four margins (default: 0.7in 0.75in 0.85in 0.75in");
+  lines.push("                            under swiss, 1in under plain). in, pt, cm, mm.");
   lines.push("  --page-size letter|a4|legal  (aliases: --format — page SIZE, not output format)");
   lines.push("");
   lines.push("Document structure:");
@@ -95,7 +102,7 @@ function printUsage(): void {
   lines.push("  --no-chapter-breaks       Don't start a new page at every H1.");
   lines.push("");
   lines.push("Branding:");
-  lines.push("  --watermark <text>        Diagonal watermark on every page.");
+  lines.push("  --watermark <text>        Diagonal watermark on every page (DRAFT, CONFIDENTIAL).");
   lines.push("  --header-template <html>");
   lines.push("  --footer-template <html>  Mutex with --page-numbers.");
   lines.push("  --no-confidential         Suppress the CONFIDENTIAL footer.");
@@ -111,10 +118,17 @@ function printUsage(): void {
   lines.push("  ```mermaid / ```excalidraw fences render as vector diagrams.");
   lines.push("  Add render=false to a fence info string to keep it as a code block.");
   lines.push("  Local images are inlined; oversized rasters downscale to print resolution.");
-  lines.push("  --strict                  Missing/remote images fail the run (CI mode).");
+  lines.push("  --strict                  Missing, remote, out-of-tree, non-image, oversized or");
+  lines.push("                            non-regular-file images fail the run (CI mode).");
   lines.push("");
   lines.push("Network:");
-  lines.push("  --allow-network           Load external images (off by default).");
+  lines.push("  --allow-network           Load external images (off by default: a remote image");
+  lines.push("                            shows as a visible blocked placeholder).");
+  lines.push("");
+  lines.push("Metadata:");
+  lines.push("  --title <text>            Document title (default: the first H1).");
+  lines.push("  --author <text>           Author for the cover and PDF metadata.");
+  lines.push("  --date <text>             Date for the cover (default: today).");
   lines.push("");
   lines.push("Examples:");
   lines.push("  $P generate letter.md");
@@ -124,6 +138,15 @@ function printUsage(): void {
   lines.push("");
   lines.push("Run `$P setup` to verify the browser (Aside, or gstack's own fallback) + pdftotext install.");
   console.error(lines.join("\n"));
+}
+
+function styleFromFlags(f: Record<string, string | boolean>, command: string): Style | undefined {
+  if (f.style === undefined) return undefined;
+  const value = typeof f.style === "string" ? f.style.toLowerCase() : "";
+  if ((STYLES as readonly string[]).includes(value)) return value as Style;
+  const got = typeof f.style === "string" ? `'${f.style}'` : "no value";
+  console.error(`$P ${command}: invalid --style (got ${got}). Expected ${STYLES.join(" or ")}, for example --style plain.`);
+  process.exit(ExitCode.BadArgs);
 }
 
 function generateOptionsFromFlags(parsed: ParsedArgs): GenerateOptions {
@@ -149,6 +172,7 @@ function generateOptionsFromFlags(parsed: ParsedArgs): GenerateOptions {
     input: p[0],
     output: p[1],
     to: to as GenerateOptions["to"],
+    style: styleFromFlags(f, "generate"),
     margins: f.margins as string | undefined,
     marginTop: f["margin-top"] as string | undefined,
     marginRight: f["margin-right"] as string | undefined,
@@ -192,6 +216,7 @@ function previewOptionsFromFlags(parsed: ParsedArgs): PreviewOptions {
   };
   return {
     input: p[0],
+    style: styleFromFlags(f, "preview"),
     cover: f.cover === true,
     toc: f.toc === true,
     watermark: typeof f.watermark === "string" ? f.watermark : undefined,

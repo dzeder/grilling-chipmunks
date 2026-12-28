@@ -9,8 +9,9 @@ answer does.
 
 | Source | Type | Where | Sensitivity |
 |---|---|---|---|
-| Claude Code session JSONL | `transcript` | `~/.claude/projects/*/` | High — full conversations including tool I/O |
-| Codex CLI session JSONL | `transcript` | `~/.codex/sessions/YYYY/MM/DD/` | High |
+| Claude Code session JSONL | `transcript` | `${CLAUDE_CONFIG_DIR:-~/.claude}/projects/*/` | High — full conversations including tool I/O |
+| Codex CLI session JSONL | `transcript` | `${CODEX_HOME:-~/.codex}/sessions/YYYY/MM/DD/` | High |
+| Gemini CLI session JSONL / JSON | `transcript` | `${GEMINI_CONFIG_DIR:-${GEMINI_CLI_HOME:-~}/.gemini}/tmp/*/chats/` | High |
 | Cursor session SQLite (V1.0.1) | `transcript` | `~/Library/Application Support/Cursor/` | Same — deferred V1.0.1 |
 | Eureka log | `eureka` | `~/.gstack/analytics/eureka.jsonl` | Medium — your insights, often non-secret |
 | Project learnings | `learning` | `~/.gstack/projects/<slug>/learnings.jsonl` | Medium |
@@ -35,8 +36,11 @@ key, optionally narrowed by the `transcript_repos` allowlist:
 | `off` | No transcripts; other memory still syncs |
 | `recent+repos`, `all+repos`, `new@…+repos` | The same window, only for the repos in `transcript_repos`. gstack adds and removes `+repos` itself. |
 
-Both sources are covered: Claude Code sessions (`~/.claude/projects/`) and
-Codex sessions (`~/.codex/sessions/`), from every project on this machine
+All three sources are covered: Claude Code sessions (`~/.claude/projects/`, or
+`$CLAUDE_CONFIG_DIR/projects/` when that is set), Codex sessions
+(`~/.codex/sessions/`, or `$CODEX_HOME/sessions/` when that is set), and Gemini CLI
+sessions (`~/.gemini/tmp/*/chats/`, or under `$GEMINI_CONFIG_DIR` / `$GEMINI_CLI_HOME/.gemini`
+when set), from every project on this machine
 that your per-remote trust policy allows, not only the current repo. Pages go
 to your brain: the local engine (PGLite or Supabase) in local-stdio mode, or
 the artifacts repo the remote brain pulls from in remote-http mode.
@@ -129,7 +133,13 @@ publish, or run `gstack-config set transcript_ingest_mode off`.
 
 - **Sessions with no resolvable git remote** (running in `/tmp/`, scratch
   dirs, etc.) are skipped by default. Pass `--include-unattributed` to
-  the ingest helper to opt them in.
+  the ingest helper to opt them in. A remote Postgres brain gets
+  them only when you marked it personal; one marked shared, or not marked,
+  doesn't, and the run prints the
+  `gstack-config set brain_trust_policy@<id> personal` command for it.
+  A Postgres brain has its own id, so the `local` mark setup adds by itself
+  doesn't count for it. A brain your agent reaches over HTTP never gets them,
+  because its pages go through your artifacts repository.
 
 - **Repos under a `deny` trust policy** (set in `/setup-gbrain` Step 6)
   are skipped — neither code nor transcripts from those repos ingest.
@@ -393,25 +403,11 @@ Until gbrain ships:
 we always print the command rather than pretending we know who has
 permission to run it.
 
-### CLAUDE.md block in Path 4
+### CLAUDE.md
 
-Distinct from local-stdio mode. Token is **never** written to CLAUDE.md
-(many projects check CLAUDE.md into git). The block records the URL,
-the verified server version, the artifacts repo URL (if provisioned),
-and the per-repo trust policy.
-
-```markdown
-## GBrain Configuration (configured by /setup-gbrain)
-- Mode: remote-http
-- MCP URL: https://wintermute.tail554574.ts.net:3131/mcp
-- Server version: gbrain v0.27.1
-- Setup date: 2026-05-06
-- MCP registered: yes (user scope)
-- Token: stored in ~/.claude.json (do not commit; never written to CLAUDE.md)
-- Artifacts repo: github.com/garrytan/gstack-artifacts-garrytan (private)
-- Artifacts sync: artifacts-only
-- Current repo policy: read-write
-```
+`/setup-gbrain` writes nothing into CLAUDE.md or AGENTS.md (many projects check
+them into git). The token lives only in `~/.claude.json`, and
+`gstack-gbrain-detect` reads the rest live.
 
 ### Token rotation
 

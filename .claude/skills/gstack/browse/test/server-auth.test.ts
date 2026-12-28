@@ -71,13 +71,13 @@ describe('Server auth security', () => {
       { Origin: pinned },
       { Origin: 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', Host: '127.0.0.1:34567' },
       { Host: '127.0.0.1:34567', ...bearer(server.rootToken) },
-    ]) {
+    ] as Array<Record<string, string>>) {
       const denied = await statusAndJson(await post(headers));
       expect(denied).toEqual({ status: 403, body: { error: 'Forbidden' } });
     }
   });
 
-  // Test 1c: newtab must check domain restrictions (CSO finding #5)
+  // Test 1c: newtab must check domain restrictions (security audit finding #5)
   // Domain check for newtab is now unified with goto in the scope check section:
   // (command === 'goto' || command === 'newtab') && args[0] → checkDomain
   test('newtab enforces domain restrictions', () => {

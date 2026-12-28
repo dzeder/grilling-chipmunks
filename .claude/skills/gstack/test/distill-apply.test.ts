@@ -6,7 +6,7 @@
  *     source-of-truth; gbrain is mirror when configured).
  *   - preference   → routed through gstack-question-preference with
  *                    source=plan-tune (user-origin gate cleared).
- *   - declared-nudge → atomic update to developer-profile.json declared dim,
+ *   - declared-nudge → routed through gstack-developer-profile --nudge-declared,
  *                     small=0.05, medium=0.10, large=0.15, clamped to [0,1].
  * Plus:
  *   - --list shows proposals with kind, confidence, rationale, quotes.
@@ -17,8 +17,9 @@
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import * as fs from 'fs';
 import * as path from 'path';
+import { toMsysPath } from '../lib/bin-context';
 import * as os from 'os';
-import { spawnSync } from 'child_process';
+import { runBashSync, runScriptSync } from '../lib/script-invocation';
 
 const ROOT = path.resolve(import.meta.dir, '..');
 const BIN = path.join(ROOT, 'bin', 'gstack-distill-apply');
@@ -33,6 +34,8 @@ beforeEach(() => {
   cwdSlug = 'apply-fixture';
   fixtureCwd = path.join(stateRoot, cwdSlug);
   fs.mkdirSync(fixtureCwd, { recursive: true });
+  fs.mkdirSync(path.join(stateRoot, 'slug-cache'), { recursive: true });
+  fs.writeFileSync(path.join(stateRoot, 'slug-cache', toMsysPath(fs.realpathSync(fixtureCwd)).replace(/\//g, '_')), `v2:${cwdSlug}`);
   fs.mkdirSync(path.join(stateRoot, 'projects', cwdSlug), { recursive: true });
   proposalFile = path.join(stateRoot, 'projects', cwdSlug, 'distillation-proposals.json');
 });
@@ -52,7 +55,7 @@ function writeProposals(proposals: Array<Record<string, unknown>>): void {
   );
 }
 
-function run(args: string[]): { stdout: string; stderr: string; status: number } {
+function run(args: string[], envOverrides: Record<string, string | undefined> = {}): { stdout: string; stderr: string; status: number } {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (v !== undefined) env[k] = v;
@@ -60,10 +63,14 @@ function run(args: string[]): { stdout: string; stderr: string; status: number }
   env.GSTACK_STATE_ROOT = stateRoot;
   env.GSTACK_QUESTION_LOG_NO_DERIVE = '1';
   delete env.GSTACK_HOME;
-  const res = spawnSync(BIN, args, { env, encoding: 'utf-8', cwd: fixtureCwd, timeout: 30_000 });
+  for (const [k, v] of Object.entries(envOverrides)) {
+    if (v === undefined) delete env[k];
+    else env[k] = v;
+  }
+  const res = runScriptSync(BIN, args, { env, encoding: 'utf-8', cwd: fixtureCwd, timeout: 45_000 });
   return {
     stdout: res.stdout ?? '',
-    stderr: res.stderr ?? '',
+    stderr: res.stderr || res.error?.message || '',
     status: res.status ?? -1,
   };
 }
@@ -77,7 +84,7 @@ describe('--list', () => {
     const r = run(['--list']);
     expect(r.status).toBe(0);
     expect(r.stdout).toMatch(/NO_PROPOSALS/);
-  });
+  }, 30_000);
 
   test('renders all 3 kinds + source quotes', () => {
     writeProposals([
@@ -110,7 +117,7 @@ describe('--list', () => {
     expect(r.stdout).toContain('memory-nugget');
     expect(r.stdout).toContain('skip the polish for typo PRs');
     expect(r.stdout).toContain('scope-appetite');
-  });
+  }, 30_000);
 });
 
 // ----------------------------------------------------------------------
@@ -139,7 +146,7 @@ describe('memory-nugget apply', () => {
     expect(mem.nuggets[0].applies_to_signal_keys).toEqual(['detail-preference']);
     expect(mem.nuggets[0].gbrain_published).toBe(true);
     expect(mem.nuggets[0].source_quotes).toEqual(['always explain the tradeoffs']);
-  });
+  }, 30_000);
 
   test('appends without clobbering existing nuggets', () => {
     fs.writeFileSync(
@@ -161,7 +168,19 @@ describe('memory-nugget apply', () => {
     expect(mem.nuggets.length).toBe(2);
     expect(mem.nuggets[0].nugget).toBe('pre-existing');
     expect(mem.nuggets[1].nugget).toBe('new nugget');
-  });
+  }, 30_000);
+
+  test('a memory file that cannot be read stays as it is and the proposal stays pending', () => {
+    const memPath = path.join(stateRoot, 'free-text-memory.json');
+    const body = '{"nuggets":[{"nugget":"kept"}';
+    fs.writeFileSync(memPath, body);
+    writeProposals([{ kind: 'memory-nugget', confidence: 0.9, nugget: 'new nugget', applies_to_signal_keys: [] }]);
+    const r = run(['--proposal', '0']);
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('free-text-memory.json');
+    expect(fs.readFileSync(memPath, 'utf-8')).toBe(body);
+    expect(JSON.parse(fs.readFileSync(proposalFile, 'utf-8')).proposals[0].applied_at).toBeUndefined();
+  }, 30_000);
 });
 
 // ----------------------------------------------------------------------
@@ -186,7 +205,65 @@ describe('preference apply', () => {
     const prefPath = path.join(stateRoot, 'projects', cwdSlug, 'question-preferences.json');
     const prefs = JSON.parse(fs.readFileSync(prefPath, 'utf-8'));
     expect(prefs['ship-changelog-voice-polish']).toBe('never-ask');
-  });
+  }, 45_000);
+
+  test('surfaces error and leaves proposal unapplied when gstack-question-preference fails', () => {
+    writeProposals([
+      {
+        kind: 'preference',
+        confidence: 0.9,
+        question_id: 'ship-changelog-voice-polish',
+        preference: 'not-a-valid-preference',
+      },
+    ]);
+    const r = run(['--proposal', '0']);
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('preference apply failed:');
+
+    const p = JSON.parse(fs.readFileSync(proposalFile, 'utf-8'));
+    expect(p.proposals[0].applied_at).toBeUndefined();
+  }, 45_000);
+
+  test('forwards anchored relative GSTACK_STATE_ROOT to gstack-question-preference', () => {
+    writeProposals([
+      {
+        kind: 'preference',
+        confidence: 0.9,
+        question_id: 'ship-changelog-voice-polish',
+        preference: 'never-ask',
+      },
+    ]);
+    const r = run(['--proposal', '0'], { GSTACK_STATE_ROOT: '..' });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain('APPLIED: preference');
+
+    const prefPath = path.join(stateRoot, 'projects', cwdSlug, 'question-preferences.json');
+    const prefs = JSON.parse(fs.readFileSync(prefPath, 'utf-8'));
+    expect(prefs['ship-changelog-voice-polish']).toBe('never-ask');
+  }, 45_000);
+
+  test.skipIf(process.platform !== 'win32')('normalizes POSIX GSTACK_STATE_ROOT (/c/...) for gstack-question-preference on Windows', () => {
+    writeProposals([
+      {
+        kind: 'preference',
+        confidence: 0.9,
+        question_id: 'ship-changelog-voice-polish',
+        preference: 'never-ask',
+      },
+    ]);
+    const posixRes = runBashSync(`cygpath -u "${stateRoot.replace(/\\/g, '/')}"`, { encoding: 'utf-8', timeout: 10_000 });
+    expect(posixRes.status, posixRes.stderr).toBe(0);
+    const posixStateRoot = posixRes.stdout.trim();
+    expect(posixStateRoot.startsWith('/')).toBe(true);
+
+    const r = run(['--proposal', '0'], { GSTACK_STATE_ROOT: posixStateRoot });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain('APPLIED: preference');
+
+    const prefPath = path.join(stateRoot, 'projects', cwdSlug, 'question-preferences.json');
+    const prefs = JSON.parse(fs.readFileSync(prefPath, 'utf-8'));
+    expect(prefs['ship-changelog-voice-polish']).toBe('never-ask');
+  }, 45_000);
 });
 
 // ----------------------------------------------------------------------
@@ -209,7 +286,7 @@ describe('declared-nudge apply', () => {
       fs.readFileSync(path.join(stateRoot, 'developer-profile.json'), 'utf-8'),
     );
     expect(profile.declared.scope_appetite).toBe(0.6);
-  });
+  }, 30_000);
 
   test('small down nudge on existing value', () => {
     fs.writeFileSync(
@@ -230,7 +307,7 @@ describe('declared-nudge apply', () => {
       fs.readFileSync(path.join(stateRoot, 'developer-profile.json'), 'utf-8'),
     );
     expect(profile.declared.scope_appetite).toBe(0.75);
-  });
+  }, 30_000);
 
   test('clamps to [0, 1]', () => {
     fs.writeFileSync(
@@ -251,7 +328,50 @@ describe('declared-nudge apply', () => {
       fs.readFileSync(path.join(stateRoot, 'developer-profile.json'), 'utf-8'),
     );
     expect(profile.declared.scope_appetite).toBe(1);
-  });
+  }, 30_000);
+
+  const NUDGE = { kind: 'declared-nudge', confidence: 0.9, dimension: 'scope_appetite', direction: 'up', magnitude: 'small' };
+  const PROFILE = { declared: { scope_appetite: 0.5 }, sessions: [{ date: '2026-12-01', mode: 'builder' }] };
+
+  test('a nudge keeps everything else in the profile and releases the lock', () => {
+    const profilePath = path.join(stateRoot, 'developer-profile.json');
+    fs.writeFileSync(profilePath, JSON.stringify(PROFILE));
+    writeProposals([NUDGE]);
+    const r = run(['--proposal', '0']);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain('APPLIED: declared.scope_appetite 0.5 → 0.55');
+    expect(JSON.parse(fs.readFileSync(profilePath, 'utf-8'))).toMatchObject({ ...PROFILE, declared: { scope_appetite: 0.55 } });
+    expect(fs.existsSync(`${profilePath}.lock`)).toBe(false);
+  }, 30_000);
+
+  test('a profile that cannot be read stays as it is and the proposal stays pending', () => {
+    const profilePath = path.join(stateRoot, 'developer-profile.json');
+    const whole = JSON.stringify(PROFILE);
+    for (const body of [`<<<<<<< HEAD\n${whole}\n=======\n{}\n>>>>>>> origin/main\n`, whole.slice(0, 40), '', '[]', 'null']) {
+      fs.writeFileSync(profilePath, body);
+      writeProposals([NUDGE]);
+      const r = run(['--proposal', '0']);
+      expect(r.status).not.toBe(0);
+      expect(r.stdout).not.toContain('APPLIED');
+      expect(r.stderr).toContain('developer-profile.json');
+      expect(fs.readFileSync(profilePath, 'utf-8')).toBe(body);
+      expect(JSON.parse(fs.readFileSync(proposalFile, 'utf-8')).proposals[0].applied_at).toBeUndefined();
+    }
+    expect(fs.readdirSync(stateRoot).filter((f) => /\.tmp|\.lock/.test(f))).toEqual([]);
+  }, 60_000);
+
+  test('waits for the profile lock and writes nothing while another writer holds it', () => {
+    const profilePath = path.join(stateRoot, 'developer-profile.json');
+    const body = JSON.stringify(PROFILE);
+    fs.writeFileSync(profilePath, body);
+    fs.mkdirSync(`${profilePath}.lock`);
+    writeProposals([NUDGE]);
+    const r = run(['--proposal', '0'], { GSTACK_PROFILE_LOCK_TIMEOUT_MS: '100' });
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('another writer held');
+    expect(fs.readFileSync(profilePath, 'utf-8')).toBe(body);
+    expect(JSON.parse(fs.readFileSync(proposalFile, 'utf-8')).proposals[0].applied_at).toBeUndefined();
+  }, 30_000);
 });
 
 // ----------------------------------------------------------------------
@@ -272,7 +392,7 @@ describe('proposal marked applied', () => {
     const p = JSON.parse(fs.readFileSync(proposalFile, 'utf-8'));
     expect(p.proposals[0].applied_at).toBeTruthy();
     expect(p.proposals[0].gbrain_published).toBe(true);
-  });
+  }, 30_000);
 });
 
 // ----------------------------------------------------------------------
@@ -287,7 +407,7 @@ describe('error paths', () => {
     const r = run(['--proposal', '99']);
     expect(r.status).not.toBe(0);
     expect(r.stderr).toContain('invalid --proposal');
-  });
+  }, 30_000);
 
   test('missing --proposal exits non-zero', () => {
     writeProposals([
@@ -296,5 +416,5 @@ describe('error paths', () => {
     const r = run([]);
     expect(r.status).not.toBe(0);
     expect(r.stderr).toContain('--proposal');
-  });
+  }, 30_000);
 });

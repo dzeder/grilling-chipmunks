@@ -199,8 +199,23 @@ function readShebang(script: string): string {
 }
 
 const warned = new Set<string>();
+const defaultBashCache = new Map<string, Extract<BashResolution, { ok: true }>>();
 function windowsBash(o: InvocationOptions): { ok: true; bash: string } | { ok: false; error: string; tried: BashCandidate[] } {
-  const res = o.resolve ? o.resolve() : resolveWindowsBash(o);
+  let res: BashResolution;
+  const cacheable = !o.resolve && !o.exists && !o.gitExecPath && !o.which && !o.uname && !o.platform;
+  if (cacheable) {
+    const env = o.env ?? process.env;
+    const key = `${env.GSTACK_GIT_BASH ?? ''}\0${env.GSTACK_BASH ?? ''}\0${env.PATH ?? env.Path ?? ''}\0${env.LOCALAPPDATA ?? ''}\0${env.USERPROFILE ?? ''}`;
+    const hit = defaultBashCache.get(key);
+    if (hit && fs.existsSync(hit.bash)) {
+      res = hit;
+    } else {
+      res = resolveWindowsBash(o);
+      if (res.ok) defaultBashCache.set(key, res);
+    }
+  } else {
+    res = o.resolve ? o.resolve() : resolveWindowsBash(o);
+  }
   if (res.warning && !warned.has(res.warning)) { warned.add(res.warning); process.stderr.write(res.warning + '\n'); }
   return res.ok ? { ok: true, bash: res.bash } : { ok: false, error: res.message, tried: res.tried };
 }
@@ -213,9 +228,18 @@ export function scriptInvocation(script: string, args: readonly string[], o: Inv
   return bash.ok ? { ok: true, cmd: bash.bash, argv: [slash(script), ...args] } : bash;
 }
 
-/** How to run `bash -c <command>` on this platform. */
+/**
+ * Characters of one argument that Git Bash keeps when a Windows program starts it: the Cygwin/MSYS runtime silently drops
+ * the rest of an argument with spaces (#4773; reported on Git for Windows 2.53, bash 5.2.37).
+ */
+export const WINDOWS_BASH_ARG_MAX = 8186;
+
+/** How to run `bash -c <command>` on this platform. On Windows a command Git Bash would cut off is refused, never run. */
 export function bashCommandInvocation(command: string, o: InvocationOptions = {}): Invocation {
   if ((o.platform ?? process.platform) !== 'win32') return { ok: true, cmd: 'bash', argv: ['-c', command] };
+  if (command.length > WINDOWS_BASH_ARG_MAX) {
+    return { ok: false, error: `argument list too long for Git Bash: the bash -c command is ${command.length.toLocaleString('en-US')} characters and Git Bash on Windows keeps only the first ${WINDOWS_BASH_ARG_MAX.toLocaleString('en-US')}, so it was not started rather than run cut off (#4773)` };
+  }
   const bash = windowsBash(o);
   return bash.ok ? { ok: true, cmd: bash.bash, argv: ['-c', command] } : bash;
 }

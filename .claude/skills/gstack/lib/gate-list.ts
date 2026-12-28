@@ -21,7 +21,7 @@
  * Rendered by bin/gstack-gate; rows land in decisions.jsonl (lib/headless-artifacts.ts).
  */
 import { createHash } from 'node:crypto';
-import { ownerWordsLine } from './autoplan-owner-text';
+import { ownerWordsLine, type OwnerLine } from './autoplan-owner-text';
 import type { DecisionRow } from './headless-artifacts';
 
 /** `changes_plan`: choosing this option is an accepted plan change (reopens its phase plus Eng, prints APPLY:). */
@@ -39,31 +39,48 @@ export interface GateItem {
   origin?: string;
   /** Advisory lines rendered under the item (PLAN_REALITY: a plan term with no number, arm list or rule body). */
   flags?: string[];
-  /** Answered at an earlier revision on an unchanged proposal from a phase that did not rerun. */
+  /** Answered at an earlier revision on an unchanged proposal from a phase that did not rerun, or an owner-page item the owner answered whose basis is unchanged. */
   carried?: { from: string; chosen: string; gate_rev: number };
   /** A round-cap item (lib/autoplan-budget.ts): `b` grants the phase one more round and reopens it. */
-  cap?: { phase: string; kind: 'deferred' | 'blocker' | 'delta'; ref?: string };
+  cap?: { phase: string; kind: 'deferred' | 'blocker' | 'delta'; ref?: string; /** A delta item for every phase revise `ref` passed at its cap; absent on a gate written with one delta item per phase. */ phases?: string[] };
   /** The buildGate branch that wrote it (lib/autoplan-gate.ts); `kind` alone mislabels disagreements and single-voice challenges. */
   item_class?: ItemClass;
   /** An open Critical or High finding (its ids, a paired twin included): `a` applies the reviewer's fix to the plan. */
   finding?: string[];
 }
 export type ItemClass = 'challenge2' | 'challenge1' | 'disagree' | 'agent' | 'cap_deferred' | 'cap_blocker' | 'cap_delta' | 'finding' | 'p1'
-  | 'proposal' | 'confirm_direction' | 'day_one' | 'cut' | 'cuts';
+  | 'proposal' | 'confirm_direction' | 'day_one' | 'cut' | 'cuts' | 'owner_words' | 'owner_choice' | 'coverage';
 export interface GateList { schema_version: 1; run: string; gate_rev: number; items: GateItem[]; title?: string;
+  /** Adaptive Crossfire "What Actually Changed" summary rendered before final approval. */
+  what_changed?: import('./autoplan-crossfire').WhatChangedSummary;
   /** Bumped by every `recommend`, so a `rec` relayed before it no longer matches `recHash`. */
   rec_rev?: number;
   /** 2: rendered with the run-bound `recHash`; absent on a gate written before it, whose renders printed `legacyRecHash`. */
   rec_hash_v?: 2;
   /** The plan's plain-language ask, read from the reviewed plan (lib/captain-brief.ts `buildEli5`); printed first. */
   eli5?: GateEli5;
+  /** What the owner always sees before approving, in the plan's own words (lib/autoplan-direct.ts). */
+  disclosures?: GateDisclosures;
+  /** Who read the plan, what they raised and what became of it, or why nobody did (lib/autoplan-direct.ts reviewStatement). Absent on a run whose reviewers were asked for. */
+  review?: string;
   /** The plan's `### Owner's words` (lib/autoplan-owner-text.ts): the quotes a challenge must name to keep the plan's direction; `verified` when a recorded owner reply holds it. */
-  owner_words?: { status: 'ok' | 'malformed' | 'none'; quotes: Array<{ n: number; who: string; text: string; verified: boolean }>; reason?: string; fix?: string };
+  owner_words?: { status: 'ok' | 'malformed' | 'none'; quotes: Array<{ n: number; who: string; text: string; verified: boolean; ruling_verified?: boolean; line?: OwnerLine }>; reason?: string; fix?: string };
+  /** A first version (a Day one section or `--first-version`): the owner brief adds the gstack-first-use line. */
+  first_version?: boolean;
   /** The one-reviewer check of an unreviewed post-cap delta before a carry (lib/autoplan-carry.ts). */
   carry_check?: { attempt: string; model: string; verdict: 'passed' | 'failed' | 'unavailable'; max_severity: string; findings: number; at: string } }
-/** The captain approvals shape (crew/docs/captain.md § Approvals), section text taken from the reviewed plan; '' when absent. */
+/** The captain approvals shape (capy/skill/gstack/captain.md § 3), section text taken from the reviewed plan; '' when absent. */
 export interface GateEli5 { summary: string; before_after: string; why: string; cause: string; decisions: string; plan_file_sha256: string }
+export interface GateDisclosures { alternatives: string; trade_offs: string; cannot_undo: string; uncertain: string }
+export const DISCLOSURE_FIELDS = [['alternatives', 'Alternatives'], ['trade_offs', 'Trade-offs'], ['cannot_undo', "What can't be undone"], ['uncertain', "What's still uncertain"]] as const;
 export const ELI5_FIELDS = [['before_after', 'Before → after'], ['why', 'Why it matters'], ['cause', 'What caused this work'], ['decisions', 'Big decisions']] as const;
+
+export const DISCLOSURE_TEMPLATE = [
+  '### Alternatives', '<each other way you considered, and why this one>',
+  '### Trade-offs', '<what this choice costs>',
+  "### What can't be undone", `<"Nothing: <why>", or what stays done after a revert: data lost for good, private data exposed, access widened, money spent, a message sent, a release published>`,
+  "### What's still uncertain", '<what you do not know yet, or "Nothing: <why>">',
+].join('\n');
 
 export interface GateChoice { id: string; chosen: string; kind: 'auto' | 'approval'; how: 'recommended' | 'override' | 'auto_default'; prior?: boolean }
 export interface ParsedReply {
@@ -71,12 +88,21 @@ export interface ParsedReply {
   /** `rec`: the reply took the recommendations (any alias, with or without `except`). */
   mode?: 'rec' | 'as-is' | 'tokens';
   error?: 'GATE_REV_STALE' | 'GATE_REPLY_UNPARSED' | 'GATE_EMPTY';
+  /** True when the reply opened an `except`/`but` exception clause with no override tokens (truncated syntax, never free prose). */
+  incomplete?: boolean;
 }
 
 export const PAGE_SIZE = 7;
 /** Reply openers that take every recommendation: `rec` and its silent aliases. */
 const REC_ALIASES: string[][] = [['rec'], ['all'], ['approve', 'all'], ['accept', 'all'], ['take', 'all', 'recommendations'], ['do', 'it']];
 const ID_RE = /^[a-z]*[0-9]+$/;
+const DANGLING_EXCEPT_RE = /^(except|but)[.\u2026\u2014-]*$/;
+
+export function parseReplyDetail(parsed: Pick<ParsedReply, 'error' | 'incomplete' | 'unparsed'>): string {
+  if (parsed.error === 'GATE_EMPTY') return 'empty reply';
+  if (parsed.incomplete) return `incomplete exception list after ${parsed.unparsed.join(' ')}; expected at least one <id><option> override`;
+  return `unparsed: ${parsed.unparsed.join(', ')}`;
+}
 
 export function validateGateList(list: unknown): string[] {
   const problems: string[] = [];
@@ -89,6 +115,8 @@ export function validateGateList(list: unknown): string[] {
     if (!g.eli5 || typeof g.eli5 !== 'object') problems.push('eli5 must be an object');
     else for (const k of ['summary', 'before_after', 'why', 'cause', 'decisions', 'plan_file_sha256'] as const) if (typeof g.eli5[k] !== 'string') problems.push(`eli5.${k} must be a string`);
   }
+  if (g.disclosures !== undefined) for (const [k] of DISCLOSURE_FIELDS) if (typeof g.disclosures?.[k] !== 'string' || !g.disclosures[k].trim()) problems.push(`disclosures.${k} must be a non-empty string`);
+  if (g.review !== undefined && (typeof g.review !== 'string' || !g.review.trim())) problems.push('review must be a non-empty string');
   if (!Array.isArray(g.items) || g.items.length === 0) return [...problems, 'items must be a non-empty array'];
   const seen = new Set<string>();
   g.items.forEach((item, i) => {
@@ -139,6 +167,8 @@ export function renderGate(list: GateList, page = 1, pageSize = PAGE_SIZE): stri
   lines.push(`GATE: run=${list.run} gate_rev=${list.gate_rev} items=${list.items.length} page=${current}/${pages}${list.title ? ` — ${list.title}` : ''}`);
   lines.push('');
   if (list.eli5 && current === 1) lines.push(...renderEli5(list.eli5), '');
+  if (list.review && current === 1) lines.push(`Review: ${list.review}`, '');
+  if (list.disclosures && current === 1) for (const [key, title] of DISCLOSURE_FIELDS) lines.push(`${title}:`, list.disclosures[key].trim(), '');
   if (list.owner_words && current === 1) lines.push(...renderOwnerWords(list.owner_words), '');
   if (list.carry_check) lines.push(`Carry check ${list.carry_check.attempt}: ${list.carry_check.verdict} (${list.carry_check.model}; ${list.carry_check.findings} finding(s), highest ${list.carry_check.max_severity}).`, '');
   list.items.slice(start, start + pageSize).forEach((item, i) => {
@@ -209,8 +239,14 @@ export function parseReply(reply: string, list: GateList, gateRev?: number, prio
   else if (lead) { rec = true; rest = tokens.slice(lead.length); }
   else if (tokens[0] === 'as-is') { asIs = true; rest = tokens.slice(1); }
   if (rec || asIs) {
-    if (rest[0] === 'except') rest = rest.slice(1);
-    else if (rest.length > 0) return { ...base, unparsed: rest, error: 'GATE_REPLY_UNPARSED' };
+    if (rest[0] === 'except') {
+      rest = rest.slice(1);
+      if (rest.length === 0) return { ...base, unparsed: ['except'], error: 'GATE_REPLY_UNPARSED', incomplete: true };
+    } else if (rest.length === 1 && DANGLING_EXCEPT_RE.test(rest[0]!)) {
+      return { ...base, unparsed: rest, error: 'GATE_REPLY_UNPARSED', incomplete: true };
+    } else if (rest.length > 0) return { ...base, unparsed: rest, error: 'GATE_REPLY_UNPARSED' };
+  } else if ((tokens.length === 1 && DANGLING_EXCEPT_RE.test(tokens[0]!)) || (tokens.length === 2 && tokens[0] === 'defaults' && DANGLING_EXCEPT_RE.test(tokens[1]!))) {
+    return { ...base, unparsed: tokens, error: 'GATE_REPLY_UNPARSED', incomplete: true };
   }
   const overrides = new Map<string, string>();
   const unparsed: string[] = [];
@@ -248,7 +284,7 @@ export function keepDirection(item: GateItem): string {
 
 /** The driver's own pick when nobody answers (a CEO-only run, and the shadow's free baseline): the direction kept; a cap approval stays undecided. */
 export function ruleKept(item: GateItem): string | null {
-  return (item.cap && item.kind === 'approval') || item.finding ? null : keepDirection(item);
+  return ((item.cap || item.item_class === 'coverage') && item.kind === 'approval') || item.finding ? null : keepDirection(item);
 }
 
 /** How the owner's own words answered: their reply mode, and the item ids they named with an `<id><option>` token. */

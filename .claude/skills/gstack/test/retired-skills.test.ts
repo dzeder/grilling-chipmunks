@@ -2,10 +2,10 @@
  * Retired skills: no host registers them, and setup and gstack-relink treat
  * each as a disabled skill that config cannot re-enable (GSTACK_RETIRED_SKILLS),
  * so an existing gstack-owned entry is removed on the next setup or upgrade and
- * a user's own same-name skill stays. /investigate is retired (GST-1717).
+ * a user's own same-name skill stays. /investigate is retired (GST-1717), and
+ * so are /cso (GST-3920), /qa, /qa-only and /design-review.
  * /plan-eng-review was retired in GST-1698 and came back in GST-2726: every host
- * registers it again, and external hosts still carry its methodology beside
- * gstack-autoplan/SKILL.md as plan-eng-review.md for /autoplan's eng phase.
+ * registers it again.
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'child_process';
@@ -17,14 +17,14 @@ import { runGeneration } from '../scripts/gen-skill-docs';
 
 const ROOT = path.resolve(import.meta.dir, '..');
 const REGISTRY = path.join(ROOT, 'bin', 'gstack-install-registry.sh');
-const BINS = ['gstack-config', 'gstack-lock.sh', 'gstack-relink', 'gstack-patch-names', 'gstack-skill-name.sh', 'gstack-state-root.sh', 'gstack-install-registry.sh'];
+const BINS = ['gstack-config', 'gstack-lock.sh', 'gstack-path-spelling.sh', 'gstack-relink', 'gstack-patch-names', 'gstack-skill-name.sh', 'gstack-state-root.sh', 'gstack-install-registry.sh'];
 const PLAN_ENG = 'plan-eng-review'; // pregate-literal: GST-2726 took plan-eng-review off GSTACK_RETIRED_SKILLS; investigate stays retired
 
 test('setup and gstack-relink retire the same skills as the generator', () => {
   const r = spawnSync('bash', ['-c', '. "$1" && printf %s "$GSTACK_RETIRED_SKILLS"', '_', REGISTRY], { encoding: 'utf8', timeout: 10_000 });
   expect(r.status, r.stderr).toBe(0);
   expect(r.stdout.split(/\s+/).filter(Boolean)).toEqual(RETIRED_SKILLS);
-  expect(RETIRED_SKILLS.join(' ')).toBe('investigate verify');
+  expect(RETIRED_SKILLS.join(' ')).toBe('investigate verify cso qa qa-only design-review');
 });
 
 describe('gstack-relink after an upgrade removed /investigate (GST-1717)', () => {
@@ -63,7 +63,59 @@ describe('gstack-relink after an upgrade removed /investigate (GST-1717)', () =>
     expect(r.status, r.stderr).toBe(0);
     expect(fs.lstatSync(path.join(skills, 'investigate'), { throwIfNoEntry: false })).toBeUndefined();
     expect(fs.lstatSync(path.join(skills, 'gstack-investigate'), { throwIfNoEntry: false })).toBeUndefined();
-    expect(fs.existsSync(path.join(skills, 'ship', 'SKILL.md'))).toBe(true);
+    expect(fs.existsSync(path.join(skills, 'gstack-ship', 'SKILL.md'))).toBe(true); // ship installs as gstack-ship (#4775)
+  });
+
+  test('the dangling cso and gstack-cso entries are removed, and a user\'s own cso skill stays (GST-3920)', () => {
+    fs.mkdirSync(path.join(skills, 'cso'));
+    fs.symlinkSync(path.join(install, 'cso', 'SKILL.md'), path.join(skills, 'cso', 'SKILL.md'));
+    fs.symlinkSync(path.join(install, 'cso'), path.join(skills, 'gstack-cso'));
+    const r = relink();
+    expect(r.status, r.stderr).toBe(0);
+    expect(fs.lstatSync(path.join(skills, 'cso'), { throwIfNoEntry: false })).toBeUndefined();
+    expect(fs.lstatSync(path.join(skills, 'gstack-cso'), { throwIfNoEntry: false })).toBeUndefined();
+
+    fs.mkdirSync(path.join(skills, 'cso'));
+    const own = '---\nname: cso\ndescription: mine\n---\nmy own security review\n';
+    fs.writeFileSync(path.join(skills, 'cso', 'SKILL.md'), own);
+    const again = relink();
+    expect(again.status, again.stderr).toBe(0);
+    expect(fs.readFileSync(path.join(skills, 'cso', 'SKILL.md'), 'utf8')).toBe(own);
+  });
+
+  // Value: protects=upgrading past the /qa and /design-review removal takes out every gstack-made entry for them, says so, and keeps a user's own skill, saved plans and design files;
+  //   fails_when=an old link stays and answers "/qa" from a file that is gone, the removal is silent, or a user's skill, saved test plan or design file is deleted;
+  //   why_new=the cso case above checks one name and no message; seam=none; no_claim=external hosts (setup's prune tests below)
+  test("the dangling qa, qa-only and design-review entries are removed and named, a user's own skill and saved plans and designs stay", () => {
+    const plan = path.join(tmp, 'state', 'projects', 'me-app', 'me-main-test-plan-20261201-120000.md');
+    fs.mkdirSync(path.dirname(plan), { recursive: true });
+    fs.writeFileSync(plan, 'plan\n');
+    const design = path.join(tmp, 'state', 'projects', 'me-app', 'designs', 'design-audit-20261201', 'report.md');
+    fs.mkdirSync(path.dirname(design), { recursive: true });
+    fs.writeFileSync(design, 'design\n');
+    for (const name of ['qa', 'qa-only', 'design-review']) {
+      fs.mkdirSync(path.join(skills, name));
+      fs.symlinkSync(path.join(install, name, 'SKILL.md'), path.join(skills, name, 'SKILL.md'));
+      fs.writeFileSync(path.join(skills, name, '.gstack-owned'), `${install}\n`);
+      fs.symlinkSync(path.join(install, name), path.join(skills, `gstack-${name}`));
+    }
+    const r = relink();
+    expect(r.status, r.stderr).toBe(0);
+    for (const name of ['qa', 'qa-only', 'design-review', 'gstack-qa', 'gstack-qa-only', 'gstack-design-review']) {
+      expect(fs.lstatSync(path.join(skills, name), { throwIfNoEntry: false }), name).toBeUndefined();
+      expect(r.stdout, name).toContain(`removed /${name}: gstack no longer has it (what to do instead: docs/cut-skills.md)`);
+    }
+    const own = (name: string) => `---\nname: ${name}\ndescription: mine\n---\nmy own checklist\n`;
+    for (const name of ['qa', 'design-review']) {
+      fs.mkdirSync(path.join(skills, name));
+      fs.writeFileSync(path.join(skills, name, 'SKILL.md'), own(name));
+    }
+    const again = relink();
+    expect(again.status, again.stderr).toBe(0);
+    expect(again.stdout + again.stderr).not.toMatch(/removed \/|skipped (qa|design-review)|foreign entr/); // nothing to say: gstack no longer wants the name
+    for (const name of ['qa', 'design-review']) expect(fs.readFileSync(path.join(skills, name, 'SKILL.md'), 'utf8'), name).toBe(own(name));
+    expect(fs.readFileSync(plan, 'utf8')).toBe('plan\n');
+    expect(fs.readFileSync(design, 'utf8')).toBe('design\n');
   });
 
   test("a user's own investigate skill is left alone", () => {
@@ -115,7 +167,7 @@ describe('gstack-relink after an upgrade removed /investigate (GST-1717)', () =>
     const r = relink();
     expect(r.status, r.stderr).toBe(0);
     expect(fs.existsSync(path.join(skills, 'build-check', 'SKILL.md'))).toBe(false);
-    expect(fs.existsSync(path.join(skills, 'ship', 'SKILL.md'))).toBe(true);
+    expect(fs.existsSync(path.join(skills, 'gstack-ship', 'SKILL.md'))).toBe(true); // ship installs as gstack-ship (#4775)
   });
 
   test('gstack-config set disabled_skills verify stores build-check (#4593)', () => {
@@ -196,7 +248,7 @@ describe('gstack-relink after /plan-eng-review returned (GST-2726)', () => {
     const back = relink();
     expect(back.status, back.stderr).toBe(0);
     expect(fs.readFileSync(path.join(skills, PLAN_ENG, 'SKILL.md'), 'utf8')).toContain(`# ${PLAN_ENG}`);
-    expect(fs.existsSync(path.join(skills, 'ship', 'SKILL.md'))).toBe(true);
+    expect(fs.existsSync(path.join(skills, 'gstack-ship', 'SKILL.md'))).toBe(true); // ship installs as gstack-ship (#4775)
   });
 
   test("a user's own plan-eng-review skill is left alone", () => {
@@ -219,7 +271,7 @@ describe('setup prunes external-host entries for a retired skill whose source st
   };
 
   const pruneScript = (src: string, gen: string, host: string, retired?: string) => [
-    'set -e', 'log() { echo "$@"; }', `. "${REGISTRY}"`, ...(retired ? [`GSTACK_RETIRED_SKILLS="${retired}"`] : []),
+    'set -e', 'log() { echo "$@"; }', `. "${REGISTRY}"`, `_SKILL_BACKUP_ROOT="${path.join(path.dirname(src), 'backup')}"`, ...(retired ? [`GSTACK_RETIRED_SKILLS="${retired}"`] : []),
     ...['_gstack_link_target_abs', '_gstack_target_is_ours', '_gstack_generated_header', '_backup_skill_md', '_cleanup_weak_dir',
       '_owned_for_windows_refresh', '_skill_source_exists', '_prune_stale_generated'].map(extractFn),
     `_prune_stale_generated "${src}" "${gen}" "${host}"`,
@@ -330,7 +382,7 @@ describe('setup prunes external-host entries for a retired skill whose source st
   });
 });
 
-test('every host renders /plan-eng-review; external hosts also keep the same methodology beside gstack-autoplan', async () => {
+test('every host renders /plan-eng-review as its own skill', async () => {
   const out = fs.mkdtempSync(path.join(os.tmpdir(), 'retired-gen-'));
   try {
     const result = await runGeneration({ host: 'all', outputRoot: out });
@@ -342,12 +394,11 @@ test('every host renders /plan-eng-review; external hosts also keep the same met
     expect(hosts.size).toBeGreaterThan(5);
     for (const host of hosts) {
       const standalone = external.find(a => a.host === host && a.relativePath.endsWith('/skills/gstack-plan-eng-review/SKILL.md'));
-      const sibling = external.find(a => a.host === host && a.relativePath.endsWith('/skills/gstack-autoplan/plan-eng-review.md'));
       expect(standalone, host).toBeDefined();
-      expect(sibling, host).toBeDefined();
       const body = fs.readFileSync(path.join(out, standalone!.relativePath), 'utf8');
       expect(body).toMatch(/^---\nname: (gstack-)?plan-eng-review\n/);
-      expect(fs.readFileSync(path.join(out, sibling!.relativePath), 'utf8')).toBe(body);
+      expect(body).toContain('sections/review-sections.md');
+      expect(fs.existsSync(path.join(path.dirname(path.join(out, standalone!.relativePath)), 'sections', 'review-sections.md')), host).toBe(true);
     }
     const router = fs.readFileSync(path.join(out, 'SKILL.md'), 'utf8');
     expect(router).toContain('→ invoke `/plan-eng-review`');
@@ -424,5 +475,63 @@ describe('gstack-relink after /verify became /build-check (#4593)', () => {
     const r = relink();
     expect(r.status, r.stderr).toBe(0);
     expect(fs.readdirSync(path.join(skills, 'verify'))).toEqual(['runbook.md']);
+  });
+});
+
+describe('/cso stays removed (GST-3920)', () => {
+  const REMOVED_SCRIPTS = [
+    'scripts/build-cso-windows.ps1',
+    'scripts/build-cso.sh',
+    'scripts/cso-attestation-evidence.ts',
+    'scripts/cso-eval-output-redaction.ts',
+    'scripts/cso-eval-producer.ts',
+    'scripts/cso-eval-protocol.ts',
+    'scripts/cso-eval.ts',
+    'scripts/cso-image-matrix.ts',
+    'scripts/cso-native-evidence.ts',
+    'scripts/cso-public-ghcr.ts',
+    'scripts/cso-requalification.ts',
+    'scripts/cso-runtime-promotion.ts',
+    'scripts/cso-sbom-packages-check.jq',
+    'scripts/cso-sbom-packages.jq',
+    'scripts/cso-scanner-catalog.ts',
+    'scripts/cso-scanner-matrix.ts',
+    'scripts/cso-staging-run.ts',
+    'scripts/cso-verify-runtime-base.ts',
+  ];
+  const RUNNERS = ['package.json', 'setup', 'scripts/build.sh', ...fs.readdirSync(path.join(ROOT, '.github', 'workflows')).map(f => path.join('.github', 'workflows', f))];
+
+  test('its helper, build and evaluation scripts are gone, and no package script, setup step or workflow still runs one', () => {
+    expect(REMOVED_SCRIPTS.filter(f => fs.existsSync(path.join(ROOT, f)))).toEqual([]);
+    const stillRun = RUNNERS.flatMap(runner => {
+      const text = fs.readFileSync(path.join(ROOT, runner), 'utf8');
+      return REMOVED_SCRIPTS.filter(f => text.includes(path.basename(f))).map(f => `${runner}: ${f}`);
+    });
+    expect(stillRun).toEqual([]);
+  });
+});
+
+describe('/qa, /qa-only and /design-review stay removed', () => {
+  const REMOVED_FILES = [
+    'bin/gstack-design-build',
+    'bin/gstack-qa-evidence',
+    'design-review/templates/preview-fixtures.mjs',
+    'lib/design-build.ts',
+    'lib/dom-dump-script.ts',
+    'lib/dom-dump.js',
+    'lib/qa-evidence.ts',
+    'scripts/resolvers/qa.ts',
+  ];
+
+  test('their folders and helper files are gone, and no skill, setup step or build script still runs one', () => {
+    expect([...REMOVED_FILES, 'qa', 'qa-only', 'design-review'].filter(f => fs.existsSync(path.join(ROOT, f)))).toEqual([]);
+    const templates = fs.readdirSync(ROOT, { withFileTypes: true }).filter(d => d.isDirectory() && !d.name.startsWith('.') && d.name !== 'node_modules')
+      .map(d => path.join(d.name, 'SKILL.md.tmpl')).filter(f => fs.existsSync(path.join(ROOT, f)));
+    expect(templates.length).toBeGreaterThan(20);
+    const stillRun = ['package.json', 'setup', 'scripts/build.sh', ...templates].flatMap(runner => {
+      const text = fs.readFileSync(path.join(ROOT, runner), 'utf8');
+      return REMOVED_FILES.filter(f => text.includes(path.basename(f))).map(f => `${runner}: ${f}`);
+    });
+    expect(stillRun).toEqual([]);
   });
 });

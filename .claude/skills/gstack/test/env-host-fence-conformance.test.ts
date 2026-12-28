@@ -139,7 +139,7 @@ describe('C1: every env-var host fence resolves its own runtime paths', () => {
 describe('C1: the prelude resolves the right root in a fresh shell (env -i, set -u)', () => {
   const echo = '\necho "ROOT=$GSTACK_ROOT BIN=$GSTACK_BIN"';
   for (const host of ENV_HOSTS) {
-    test(`${host.name}: exported, repo-local, global and missing roots`, () => {
+    test(`${host.name}: exported, global, repo-local and missing roots`, () => {
       const w = fs.mkdtempSync(path.join(tmp, `${host.name}-`));
       const home = path.join(w, 'home');
       const prelude = runtimeRootPrelude(ctx(host.name));
@@ -154,6 +154,8 @@ describe('C1: the prelude resolves the right root in a fresh shell (env -i, set 
 
       const local = mkroot(path.join(repo, host.localSkillRoot));
       r = sh(prelude + echo, repo, { HOME: home });
+      expect(r.stdout.trim(), r.stderr).toBe(`ROOT=${global} BIN=${global}/bin`);
+      r = sh(prelude + echo, repo, { HOME: path.join(w, 'empty-home') });
       expect(r.stdout.trim(), r.stderr).toBe(`ROOT=${local} BIN=${local}/bin`);
 
       const exported = mkroot(path.join(w, 'exported'));
@@ -163,7 +165,7 @@ describe('C1: the prelude resolves the right root in a fresh shell (env -i, set 
       const noLib = path.join(w, 'nolib');
       fs.mkdirSync(path.join(noLib, 'bin'), { recursive: true });
       r = sh(prelude + echo, repo, { HOME: home, GSTACK_ROOT: noLib });
-      expect(r.stdout.trim(), r.stderr).toBe(`ROOT=${local} BIN=${local}/bin`);
+      expect(r.stdout.trim(), r.stderr).toBe(`ROOT=${global} BIN=${global}/bin`);
 
       if (host.name === 'codex') {
         const codexHome = mkroot(path.join(w, 'codex-home', 'skills', 'gstack'));
@@ -292,7 +294,16 @@ describe('CEO-12: the identifier allowlist matches what the skills use', () => {
   test('every allowlisted placeholder appears in some rendered fence or runtime doc fence', () => {
     const docs = fs.readdirSync(ROOT, { withFileTypes: true })
       .filter(e => e.isDirectory() && fs.existsSync(path.join(ROOT, e.name, 'SKILL.md.tmpl')))
-      .flatMap(e => fs.readdirSync(path.join(ROOT, e.name)).filter(f => f.endsWith('.md') && f !== 'SKILL.md').map(f => path.join(ROOT, e.name, f)));
+      .flatMap(e => {
+        const dir = path.join(ROOT, e.name);
+        const top = fs.readdirSync(dir).filter(f => f.endsWith('.md') && f !== 'SKILL.md').map(f => path.join(dir, f));
+        const secDir = path.join(dir, 'sections');
+        const secs = fs.existsSync(secDir)
+          ? fs.readdirSync(secDir).filter(f => f.endsWith('.md')).map(f => path.join(secDir, f))
+          : [];
+        return [...top, ...secs];
+      })
+      .concat([path.join(ROOT, 'references', 'preamble-full.md')]);
     const text = allFences().map(f => f.body).concat(docs.flatMap(d => bashFences(fs.readFileSync(d, 'utf8')).map(f => f.body))).join('\n');
     expect(Object.keys(IDENTIFIER_PLACEHOLDERS).filter(p => !text.includes(p))).toEqual([]);
   });
@@ -330,7 +341,7 @@ describe('INV-3: negative controls (planted bad fences fail each check)', () => 
     // Commit trailers with a mail address are literal text, not placeholders.
     expect(rules("git commit -m \"$(cat <<'EOF'\nfix: tidy\n\nCo-Authored-By: Claude <noreply@anthropic.com>\nEOF\n)\"")).toEqual([]);
     // Allowlisted identifiers pass; quoted-only identifiers must sit inside quotes.
-    expect(rules('git diff origin/<base>...HEAD --name-only; kill <PID>')).toEqual([]);
+    expect(rules('git diff origin/<base>...HEAD --name-only; gh run view <run-id>')).toEqual([]);
     expect(rules('aside repl \'openTab("<url>")\'; $B goto "<url>"')).toEqual([]);
     expect(rules('$B goto <url>')).toEqual(['free-text-placeholder']);
     expect(lintFence('$B goto <url>')[0].detail).toContain('<url> (unquoted)');

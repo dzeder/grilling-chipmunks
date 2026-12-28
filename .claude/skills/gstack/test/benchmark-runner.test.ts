@@ -30,7 +30,7 @@ test('estimateCostUsd computes correctly for known Claude model', () => {
 });
 
 // Opus 5.5 costs $4/MTok input and $20/MTok output; Fable 5.1 (the judge) and Astra $10 and $50.
-for (const [model, usd] of [[CLAUDE_CAPTURE_EVAL_MODEL, 0.008], [CLAUDE_JUDGE_EVAL_MODEL, 0.02], [CODEX_FRONTIER_MODEL, 0.02]] as const) {
+for (const [model, usd] of [[CLAUDE_CAPTURE_EVAL_MODEL, 0.008], [CLAUDE_JUDGE_EVAL_MODEL, 0.016], [CODEX_FRONTIER_MODEL, 0.016]] as const) {
   test(`estimateCostUsd prices the current ${model} default at its standard rate`, () => {
     expect(estimateCostUsd({ input: 1000, output: 200 }, model)).toBe(usd);
   });
@@ -98,6 +98,7 @@ test('formatTable handles a report with mixed success/error/unavailable entries'
         },
         costUsd: 0.0165,
         qualityScore: 9.2,
+        qualityJudge: 'claude-fable-5-2',
       },
       {
         provider: 'gpt',
@@ -126,6 +127,8 @@ test('formatTable handles a report with mixed success/error/unavailable entries'
   expect(table).toContain('ERROR auth');
   expect(table).toContain('unavailable');
   expect(table).toContain('9.2/10');
+  for (const text of [table, formatMarkdown(report)]) expect(text).toContain('Quality judged by claude-fable-5-2.');
+  expect(JSON.parse(formatJson(report)).entries[0].qualityJudge).toBe('claude-fable-5-2');
 });
 
 test('formatJson produces parseable JSON', () => {

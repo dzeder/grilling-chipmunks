@@ -76,18 +76,6 @@ describe('deprecated codex web-search flag is gone (#2525)', () => {
     }
   });
 
-  test('rendered autoplan phase sections resolve the token at every inline site', () => {
-    // The four phase bodies (and their codex invocations) are carved into
-    // autoplan/sections/*-phase.md — each generated section must carry the
-    // live flag, never the unresolved token.
-    for (const file of ['ceo-phase.md', 'design-phase.md', 'eng-phase.md', 'dx-phase.md']) {
-      const rendered = fs.readFileSync(path.join(ROOT, 'autoplan', 'sections', file), 'utf-8');
-      expect(rendered, `${file} lost the web-search flag`).toContain(CODEX_WEB_SEARCH_FLAG);
-      expect(rendered).not.toContain('{{CODEX_WEB_SEARCH_FLAG}}');
-    }
-    const skeleton = fs.readFileSync(path.join(ROOT, 'autoplan', 'SKILL.md'), 'utf-8');
-    expect(skeleton).not.toContain('{{CODEX_WEB_SEARCH_FLAG}}');
-  });
 });
 
 describe('codex frontier model flag is present', () => {
@@ -105,10 +93,10 @@ describe('codex frontier model flag is present', () => {
     }
   };
 
-  test('the model flag passes the selected model: GSTACK_CODEX_MODEL, then config.toml, then gpt-6-astra', () => {
+  test('the model flag passes the selected model: GSTACK_CODEX_MODEL, then config.toml, then gpt-6.3-astra', () => {
     const select = 'exec' as const;
     const isolation = ['-c', 'skills.include_instructions=false'];
-    expect(flagArgv(CODEX_MODEL_CONFIG_FLAG, select, {})).toEqual(['-c', 'model="gpt-6-astra"', ...isolation]);
+    expect(flagArgv(CODEX_MODEL_CONFIG_FLAG, select, {})).toEqual(['-c', 'model="gpt-6.3-astra"', ...isolation]);
     expect(flagArgv(CODEX_MODEL_CONFIG_FLAG, select, {}, 'model = "gpt-5.6-terra"\n')).toEqual(['-c', 'model="gpt-5.6-terra"', ...isolation]);
     expect(flagArgv(CODEX_MODEL_CONFIG_FLAG, select, { GSTACK_CODEX_MODEL: 'custom-codex' }, 'model = "gpt-5.6-terra"\n')).toEqual(['-c', 'model="custom-codex"', ...isolation]);
     // Without a selection in the same shell the command stops instead of guessing.
@@ -117,14 +105,15 @@ describe('codex frontier model flag is present', () => {
 
   test('the review model flag overrides both model settings with the same selection, and review sites run codex exec with the plain model flag', () => {
     for (const [env, config, expected] of [
-      [{}, undefined, 'gpt-6-astra'],
+      [{}, undefined, 'gpt-6.3-astra'],
       [{ GSTACK_CODEX_MODEL: 'custom-codex' }, 'review_model = "gpt-5.6-luna"\n', 'custom-codex'],
       [{}, 'model = "gpt-5.6-terra"\nreview_model = "gpt-5.6-luna"\n', 'gpt-5.6-luna'],
     ] as const) {
       const argv = flagArgv(CODEX_REVIEW_MODEL_CONFIG_FLAG, 'review', { ...env }, config);
       expect(argv).toEqual(['-c', `review_model="${expected}"`, '-c', `model="${expected}"`, '-c', 'skills.include_instructions=false']);
     }
-    for (const file of ['codex/sections/review-mode.md', 'review/sections/adversarial.md', 'ship/sections/adversarial.md']) {
+    expect(fs.readFileSync(path.join(ROOT, 'review/sections/edge-case-audit.md'), 'utf8').split('\n').filter(line => /^\s*codex (exec|review)\b/.test(line))).toEqual([]);
+    for (const file of ['codex/sections/review-mode.md']) {
       const rendered = fs.readFileSync(path.join(ROOT, file), 'utf8');
       expect(rendered.split('\n').filter(line => /\bcodex review\b/.test(line) && line.includes('2>'))).toEqual([]);
       const calls = rendered.split('\n').filter(line => line.includes('codex exec -') && line.includes('2>'));
@@ -146,15 +135,7 @@ describe('codex frontier model flag is present', () => {
     }
   });
 
-  test('rendered autoplan phase sections resolve the model token at every inline site', () => {
-    for (const file of ['ceo-phase.md', 'design-phase.md', 'eng-phase.md', 'dx-phase.md']) {
-      const rendered = fs.readFileSync(path.join(ROOT, 'autoplan', 'sections', file), 'utf-8');
-      expect(rendered, `${file} lost the model flag`).toContain(CODEX_MODEL_CONFIG_FLAG);
-      expect(rendered).not.toContain('{{CODEX_MODEL_CONFIG_FLAG}}');
-    }
-  });
 });
-
 
 describe('deprecated-flag scanner boundaries', () => {
   test('workspace archives and installed dependencies are excluded before the source walk', () => {

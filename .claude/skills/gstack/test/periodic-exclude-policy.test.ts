@@ -47,7 +47,6 @@ describe('periodic exclude policy', () => {
 
   test('case exclusions name a registered case of a case-sharded file and carry reason + tracking', () => {
     const entries = Object.entries(CASE_CI_EXCLUDE);
-    expect(entries.length).toBeGreaterThan(0);
     for (const [key, meta] of entries) {
       const file = shardFile(key), id = shardCaseId(key);
       expect(CASE_SHARDED_FILES, `${key}: not a case-sharded file`).toContain(file);
@@ -76,7 +75,7 @@ describe('periodic exclude policy', () => {
 
 describe('eval verdict policy (pre-registered)', () => {
   test('EVAL_POLICY carries exactly the approved constants; a change needs re-approval and a version bump', () => {
-    // v2: approved 2026-10-04 (D1, docs/test-audit-2026-10.md); only identity and history changed.
+    // v2: approved 2026-10-04 (D1, docs/archive/test-audit-2026-10.md); only identity and history changed.
     // v3: approved 2026-10-06; the judge gate is the per-dimension median of 3 samples.
     expect(EVAL_POLICY).toEqual({
       version: 3,

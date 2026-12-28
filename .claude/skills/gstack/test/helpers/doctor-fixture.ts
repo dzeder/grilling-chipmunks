@@ -20,15 +20,16 @@ const COPIED = [
   'setup', 'VERSION',
   'bin/gstack-doctor', 'bin/gstack-codex-status.sh', 'bin/gstack-state-root.sh', 'bin/gstack-install-registry.sh',
   'bin/gstack-render-claude.sh', 'bin/gstack-bun-version.sh', 'bin/gstack-hook-check', 'bin/gstack-config',
-  'autoplan/SKILL.md', // its frontmatter registers the autoplan hook the hooks-row test breaks
+  'plan-ceo-review/SKILL.md', // its frontmatter registers the hook the hooks-row test breaks
   'bin/gstack-launch-probe.sh',
   'bin/gstack-doctor-check.sh', 'bin/gstack-doctor-components.sh', 'bin/gstack-runtime-pins.ts', 'lib/runtime-pins.ts',
-  'bin/gstack-windows-bash.ts', 'lib/script-invocation.ts', 'lib/spawn-sync.ts', 'lib/bun-isolation.ts', 'lib/result-codes.ts', 'lib/result-codes-release.ts', 'lib/result-codes-capy.ts', 'lib/result-codes-budget.ts', 'lib/result-codes-eval.ts', 'lib/result-codes-plan.ts', 'lib/result-codes-autoplan.ts', 'lib/result-codes-browse.ts', 'lib/result-codes-clean.ts', 'lib/result-codes-plain.ts', // the windows bash row
+  'bin/gstack-repo-trap-scan.ts', 'lib/repo-trap-scan.ts', 'lib/repo-trap/types.ts', 'lib/repo-trap/jsonc.ts', 'lib/repo-trap/ini-toml.ts', 'lib/repo-trap/unicode.ts', 'lib/repo-trap/git-ide.ts', 'lib/repo-trap/devcontainer-agent.ts', 'lib/repo-trap/compose.ts',
+  'bin/gstack-windows-bash.ts', 'lib/script-invocation.ts', 'lib/spawn-sync.ts', 'lib/bun-isolation.ts', 'lib/result-codes.ts', 'lib/result-codes-release.ts', 'lib/result-codes-capy.ts', 'lib/result-codes-eval.ts', 'lib/result-codes-plan.ts', 'lib/result-codes-autoplan.ts', 'lib/result-codes-browse.ts', 'lib/result-codes-clean.ts', 'lib/result-codes-plain.ts', 'lib/result-codes-pregate.ts', 'lib/result-codes-e2e.ts', 'lib/result-codes-ci-audit.ts', 'lib/result-codes-port.ts', 'lib/result-codes-complexity-killer.ts', // the windows bash row
 ];
 const bases: string[] = [];
 /** Registers the per-test fixture cleanup; each test file calls it at top level (a hook in this module would bind to the first importing file only). */
 export function useDoctorCleanup() {
-  afterEach(() => { for (const b of bases.splice(0)) fs.rmSync(b, { recursive: true, force: true }); });
+  afterEach(() => { for (const b of bases.splice(0)) fs.rmSync(b, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
 }
 
 export const write = (file: string, text: string, mode = 0o644) => {
@@ -84,7 +85,7 @@ export function makeFixture(): Fixture {
   ]);
   const listed = spawnSync('bash', [path.join(root, 'bin/gstack-hook-check'), '--list', root], { encoding: 'utf8', timeout: 20_000 });
   const hooks = listed.stdout.split('\n').map(line => line.trim()).filter(Boolean);
-  if (!hooks.includes('autoplan/bin/phase-publication-hook')) throw new Error(`gstack-hook-check --list missed the autoplan hook: ${listed.stdout}${listed.stderr}`);
+  if (!hooks.includes('plan-ceo-review/bin/mode-handoff-hook')) throw new Error(`gstack-hook-check --list missed the plan-ceo-review hook: ${listed.stdout}${listed.stderr}`);
   for (const hook of hooks) write(path.join(root, hook), '#!/bin/sh\nexit 0\n', 0o755);
   // The doctor launches each compiled binary's --version (#2595), so the
   // stand-ins answer it like the real binaries do.
@@ -93,6 +94,9 @@ export function makeFixture(): Fixture {
   const version = fs.readFileSync(path.join(root, 'VERSION'), 'utf8').trim();
   write(path.join(state, 'installs.tsv'),
     ['claude', 'global', '-', path.join(home, '.claude/skills'), root, root, version, 'false', 'committed', '2026-10-07T00:00:00Z'].join('\t') + '\n');
+  for (const skill of ['office-hours', 'autoplan', 'plan-ceo-review', 'plan-eng-review', 'review', 'qa', 'gstack-ship', 'careful', 'freeze', 'unfreeze', 'gstack-upgrade', 'browse', 'codex', 'health']) {
+    write(path.join(home, '.claude/skills', skill, 'SKILL.md'), `---\nname: ${skill}\n---\n# ${skill}\n`);
+  }
   // The stub answers --version; anything else (the pins row runs bin/gstack-runtime-pins.ts) goes to the real bun.
   script(path.join(stub, 'bun'), ['[ "$1" = --version ] && { echo "${STUB_BUN_VERSION:-1.4.2}"; exit 0; }', `exec "${process.execPath}" "$@"`]);
   script(path.join(stub, 'codex'), ['[ "$1" = --version ] && { echo "codex-cli 0.130.0"; exit 0; }', 'echo "unexpected codex call: $*" >> "$DOCTOR_PROBE_LOG"', 'exit 9']);

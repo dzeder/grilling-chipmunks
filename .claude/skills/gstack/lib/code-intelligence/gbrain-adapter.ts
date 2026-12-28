@@ -13,7 +13,7 @@
 
 import { spawnSync } from "child_process";
 import { sha256Hex, writeReceipt } from "../egress-receipt.js";
-import { spawnGbrain, buildGbrainEnv, NEEDS_SHELL_ON_WINDOWS } from "../gbrain-exec";
+import { spawnGbrain, buildGbrainEnv, gbrainChildCwd, NEEDS_SHELL_ON_WINDOWS } from "../gbrain-exec";
 import { ensureSourceRegistered, probeSource, sourcePageCount } from "../gbrain-sources";
 import {
   assertCapability,
@@ -110,7 +110,7 @@ export class GbrainProvider implements CodeProvider {
       bytes: body == null ? 0 : Buffer.byteLength(body),
       sha256: body == null ? null : sha256Hex(body),
       consent: opts.consented === true
-        ? "code-intelligence provider=gbrain + per-repo consented=true"
+        ? "code-intelligence provider=gbrain chosen, repository not kept out, consented=true"
         : "code-intelligence provider=gbrain + consent=unchecked (content-bearing ops assert consent before sending)",
     });
   }
@@ -123,10 +123,20 @@ export class GbrainProvider implements CodeProvider {
         federated: true,
         env: opts.env,
       });
+      const effectiveId = result.source_id ?? repo.id;
+      if (result.reused_covering_source && result.covering_scope === "ancestor") {
+        throw new CodeProviderError(
+          "PROVIDER_ERROR",
+          `refused to index ${repo.path} through covering ancestor source "${effectiveId}" (${result.state.registered_path ?? "parent path"}): refreshing an ancestor source would sync sibling directories outside this consented repository`,
+          this.id,
+        );
+      }
       return {
-        id: repo.id,
+        id: effectiveId,
         state: result.state.status === "match" ? "registered" : "unknown",
-        detail: result.changed ? "registered" : "already registered",
+        detail: result.reused_covering_source
+          ? `reused existing source ${effectiveId}`
+          : result.changed ? "registered" : "already registered",
       };
     } catch (err) {
       throw this.#wrap(err);
@@ -234,6 +244,7 @@ export class GbrainProvider implements CodeProvider {
       encoding: "utf-8",
       timeout: opts.timeout ?? DEFAULT_TIMEOUT_MS,
       env: buildGbrainEnv({ baseEnv: opts.env }),
+      cwd: gbrainChildCwd(undefined, opts.env),
       shell: NEEDS_SHELL_ON_WINDOWS,
     });
   }

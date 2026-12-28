@@ -57,7 +57,6 @@ import { generateSearchBeforeBuildingSection } from './preamble/generate-search-
 import { generateMakePdfSetup } from './make-pdf';
 
 // Standalone export used directly by the resolver registry
-export { generateTestFailureTriage } from './preamble/generate-test-failure-triage';
 
 // Preamble Composition (tier → sections)
 // ─────────────────────────────────────────────
@@ -121,12 +120,13 @@ export function preambleSections(ctx: TemplateContext): string[] {
   if (tier === undefined) {
     throw new Error(
       `Missing preamble-tier frontmatter in ${ctx.tmplPath}: every template that ` +
-      `resolves {{PREAMBLE}} must declare 'preamble-tier: N' (1-4).`
+      `resolves {{PREAMBLE}} must declare 'preamble-tier: N' (0-4).`
     );
   }
-  if (tier < 1 || tier > 4) {
-    throw new Error(`Invalid preamble-tier: ${tier} in ${ctx.tmplPath}. Must be 1-4.`);
+  if (tier < 0 || tier > 4) {
+    throw new Error(`Invalid preamble-tier: ${tier} in ${ctx.tmplPath}. Must be 0-4.`);
   }
+  if (tier === 0) return [];
   const filter = ctx.modules;
   const pieceTier = (piece: PreamblePiece): number => {
     if (!filter || piece.id === null || filter.pinned.has(`preamble:${piece.id}`)) return tier;

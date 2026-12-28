@@ -39,7 +39,7 @@ Different from `/benchmark` — that skill measures web page performance (Core W
 
 ```bash
 BIN="{{RUNTIME_ROOT}}/bin/gstack-model-benchmark"
-[ -x "$BIN" ] || BIN=".claude/skills/gstack/bin/gstack-model-benchmark"
+[ -d "{{RUNTIME_ROOT}}" ] || BIN=".claude/skills/gstack/bin/gstack-model-benchmark"
 [ -x "$BIN" ] || { echo "ERROR: gstack-model-benchmark not found. Run ./setup in the gstack install dir." >&2; exit 1; }
 echo "BIN: $BIN"
 ```
@@ -86,7 +86,7 @@ If at least one is OK: AskUserQuestion:
 - **RECOMMENDATION:** A (all authed providers) because running as many as possible gives the richest comparison.
 - **Options:**
   - A) All authed providers. Completeness: 10/10.
-  - B) Only Claude. Completeness: 6/10 (no cross-model signal — use /ship's review for solo claude benchmarks instead).
+  - B) Only Claude. Completeness: 6/10 (no cross-model signal — use /gstack-ship's review for solo claude benchmarks instead).
   - C) Pick two — specify on next turn. Completeness: 8/10.
 
 ---

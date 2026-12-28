@@ -95,7 +95,7 @@ describe('native-cookie production admission', () => {
   });
 
   test.skipIf(process.platform === 'win32')('qualification refuses non-Windows without issuing a receipt', () => {
-    const result = spawnSync(process.execPath, ['--no-env-file', '--no-install', '--config=/dev/null', path.resolve(import.meta.dir, 'cookie-import-native-qualification.ts'), root], {
+    const result = spawnSync(process.execPath, ['--no-env-file', '--no-install', '--config=/dev/null', '--tsconfig-override=/dev/null', path.resolve(import.meta.dir, 'cookie-import-native-qualification.ts'), root], {
       env: isolatedEnv(), encoding: 'utf8', timeout: 10_000,
     });
     expect(result.status).toBe(1);
@@ -213,7 +213,7 @@ async function qualifiedAdapterFixture() {
   const receipt = {
     browserName: 'Edge', architecture: runtime.architecture, windowsRelease: release(),
     executableSha256: '0'.repeat(64), nodeVersion: runtime.version, bunVersion: Bun.version,
-    playwrightVersion: '1.65.0', sourceHashes,
+    playwrightVersion: '1.65.2', sourceHashes,
   };
   const virtualRoot = `C:\\gstack-${path.basename(fixture)}`;
   const windowsEnv = { LOCALAPPDATA: `${virtualRoot}\\Local`, PROGRAMFILES: `${virtualRoot}\\Apps`, 'PROGRAMFILES(X86)': `${virtualRoot}\\Apps32` };

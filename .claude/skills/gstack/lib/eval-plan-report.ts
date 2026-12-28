@@ -7,14 +7,16 @@
  * (docs/TESTING_INTERNALS.md#result-checks) hold back a model judge's numbers
  * until its hand labels pass, a zero from a counter never shown to find a
  * planted case, and a failures column with no answer-only reading beside it.
+ * Labels a third model made (R126) count only with its anchor answers passing,
+ * and the results then say the judge was checked against that model, not people.
  * Reads text only; executes nothing.
  */
 import { armIdentities, checkPrereg } from './eval-plan';
-import { checkJudgeLabels, modelGenerationProblems, type JudgeLabelCheck } from './eval-plan-checks';
+import { checkJudgeLabels, modelGenerationProblems, thirdModelLine, type JudgeLabelCheck, type ReadRun } from './eval-plan-checks';
 import type { ResultCodeName } from './result-codes';
 
 export interface ResultsIssue { code: ResultCodeName; message: string }
-export interface ResultsCheck { ok: boolean; required: string[]; no_gstack: string[]; found: string[]; missing: string[]; problems: string[]; issues: ResultsIssue[]; judge: JudgeLabelCheck | null }
+export interface ResultsCheck { ok: boolean; required: string[]; no_gstack: string[]; found: string[]; missing: string[]; problems: string[]; issues: ResultsIssue[]; warnings: ResultsIssue[]; judge: JudgeLabelCheck | null }
 export interface ResultTable { ids: Set<string>; header: string[]; rows: string[][] }
 
 const PLACEHOLDER = /^(?:|-+|—|–|n\/a|tbd|todo|\?)$/i;
@@ -41,8 +43,8 @@ export function resultTables(text: string): ResultTable[] {
   return tables;
 }
 
-export function checkResults(preregText: string, resultsText: string, labelsText: string | null = null): ResultsCheck {
-  const prereg = checkPrereg(preregText);
+export function checkResults(preregText: string, resultsText: string, labelsText: string | null = null, anchorsText: string | null = null, readRun?: ReadRun): ResultsCheck {
+  const prereg = checkPrereg(preregText, readRun);
   const issues: ResultsIssue[] = [];
   const tables = resultTables(resultsText);
   const arms = [...new Set(armIdentities(preregText))];
@@ -58,7 +60,11 @@ export function checkResults(preregText: string, resultsText: string, labelsText
   if (prereg.quick) issues.push({ code: 'EVAL_QUICK_LOOK_NO_NUMBER', message: 'the plan is a quick look (kind: quick look), which publishes no number; write a counted-run preregistration to publish one' });
   for (const s of prereg.missing) issues.push({ code: 'PREREG_INCOMPLETE', message: `## ${s}: missing` });
   for (const s of prereg.empty) issues.push({ code: 'PREREG_INCOMPLETE', message: `## ${s}: empty` });
+  const warnings: ResultsIssue[] = prereg.gate_integrity.warnings.map(({ code, message }) => ({ code, message }));
+  const smoke = prereg.loop.warnings.map(w => w.message).join('; ');
+  if (smoke) warnings.push({ code: 'EVAL_STAGE0_UNPROVEN', message: `Smoke run: ${smoke}` });
   for (const e of prereg.loop.errors) issues.push({ code: 'PREREG_INCOMPLETE', message: `## ${e.section}: ${e.message}` });
+  for (const e of prereg.gate_integrity.errors) issues.push({ code: e.code, message: `## Stage 0: ${e.message}` });
   for (const p of modelGenerationProblems(prereg.models)) issues.push({ code: 'EVAL_MODEL_OLD_GENERATION', message: p });
   for (const e of prereg.models.exceptions) if (!resultsText.toLowerCase().includes(e.model.toLowerCase())) issues.push({ code: 'EVAL_MODEL_OLD_GENERATION', message: `the results never name ${e.model}, the vendor default kept for ${e.system}; the results row names it` });
   let judge: JudgeLabelCheck | null = null;
@@ -67,9 +73,12 @@ export function checkResults(preregText: string, resultsText: string, labelsText
       for (const e of errors) issues.push({ code: 'PREREG_INCOMPLETE', message: `## ${section}: ${e}` });
     }
     if (prereg.scoring.judge && prereg.scoring.judge.toLowerCase() !== 'none') {
-      judge = labelsText === null ? null : checkJudgeLabels(prereg.scoring, labelsText, arms);
+      judge = labelsText === null ? null : checkJudgeLabels(prereg.scoring, labelsText, arms, anchorsText);
       if (!judge) issues.push({ code: 'EVAL_JUDGE_UNCHECKED', message: `the preregistration names judge ${prereg.scoring.judge}; pass --labels <hand labels.jsonl>` });
       else if (!judge.ok) issues.push({ code: 'EVAL_JUDGE_UNCHECKED', message: judge.problems.join('; ') });
+      const labeller = prereg.scoring.labeller?.model;
+      const line = labeller ? thirdModelLine(labeller, prereg.scoring.judge) : '';
+      if (labeller && !resultsText.toLowerCase().includes(line.toLowerCase())) issues.push({ code: 'EVAL_REPORT_THIRD_MODEL_UNNAMED', message: `the judge's labels came from ${labeller}; the results say "${line}"` });
     }
     const planted = new Set((prereg.diagnostics?.expected ?? []).filter(e => e.count >= 1).map(e => e.name.toLowerCase()));
     for (const t of tables) {
@@ -81,5 +90,5 @@ export function checkResults(preregText: string, resultsText: string, labelsText
       if (failures.length && !t.header.some(h => /answer[- ]only/i.test(h))) issues.push({ code: 'EVAL_REPORT_NO_ANSWER_ONLY', message: `column "${failures[0]}" counts failures with no answer-only column beside it in the same table` });
     }
   }
-  return { ok: issues.length === 0, required, no_gstack: prereg.no_gstack.arms, found, missing, problems: issues.map(i => i.message), issues, judge };
+  return { ok: issues.length === 0, required, no_gstack: prereg.no_gstack.arms, found, missing, problems: issues.map(i => i.message), issues, warnings, judge };
 }

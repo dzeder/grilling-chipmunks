@@ -1,25 +1,23 @@
 # gstack on Capy
 
-This folder holds the parts of gstack that only Capy crews use: the tools that
-run a crew of coding agents under a Captain. It stays in the public repo, but
-`./setup` loads it only on a Capy machine. Anywhere else, setup skips it and
-gstack works exactly as it does without it.
+This folder holds the crew orchestration tools: the Captain skills and release
+automation that load only on Capy machines, plus `crew/bin/gstack-crew`, a
+local git-worktree controller that also runs directly on any developer machine
+without Capy ([docs/captain-without-capy.md](../docs/captain-without-capy.md)).
+`./setup` registers `/captain` only on Capy; elsewhere gstack works as usual and
+`crew/bin/gstack-crew` can be invoked directly.
 
 ## What Capy users get on top of gstack
 
-- **Captains.** `/captain` runs many agent threads from one controller: lanes
-  send a READY block and never merge, the controller keeps the digest, relays
-  approvals in a fixed shape and runs a daily flaky-test pass
-  ([docs/captain.md](docs/captain.md)).
+- **Captains.** `/captain` is one page: a daily spending limit decides how many
+  workers run, and each one lands its own change ([captain/SKILL.md](../captain/SKILL.md);
+  the commands are in [docs/captain.md](docs/captain.md)).
 - **A merge queue.** `gstack-ship-queue` lands verified pull requests alone or
   in trains, checks the exact head before it merges, and stamps the version
   only at release time.
-- **Receipts.** `/ship` leaves a receipt for the head it checked, so the
-  controller can tell that a pull request was reviewed and tested at the commit
-  it merges.
-- **Budgets.** `/ship` and `/autoplan` meter their own spend against the cap a
-  brief sets, and stop or hand off before they cross it
-  ([docs/ship-budget.md](../docs/ship-budget.md)).
+- **The land check.** `gstack-land-check` asks three questions before a merge: did
+  the tests pass on this commit, is a serious finding or a hold open, and did a
+  change that can't be undone get its second look.
 
 How the whole factory fits together: [capy/README.md](../capy/README.md).
 
@@ -42,14 +40,14 @@ CI runs `crew/test/` with the rest of the free suite.
 
 | Path | What it holds |
 |---|---|
-| `bin/` | `gstack-release-gate` (the paid gate on main every 8 hours) and `gstack-coauthor-trailers` (credit for contributor lines a rewrite carries over) |
-| `lib/` | merge trains and waves (`ship-queue-train*`, `ship-queue-wave`, the land lock, screens, rechecks), the release gate, version-gate trains and lane ownership |
+| `bin/` | `gstack-crew` (local git-worktree controller for Claude Code and Codex CLI without Capy; see [docs/captain-without-capy.md](../docs/captain-without-capy.md)), `gstack-release-gate` (the paid gate on main every 8 hours), and `gstack-coauthor-trailers` (credit for contributor lines a rewrite carries over) |
+| `lib/` | local worktree controller modules (`crew-local-types`, `crew-local-policy`, `crew-local-spend`, `crew-local-state`, `crew-local-worktree`, `crew-local-supervise`, `crew-local-runner`), merge trains and waves (`ship-queue-train*`, `ship-queue-wave`, the land lock, screens, rechecks), the release gate, version-gate trains and lane ownership |
 | `scripts/` | the release cut and its daily check (`release-cut`, `release-cadence`), and the paid-eval CI steps only our crews run (train gate and backstop, gate cost, gate reuse, receipt recovery, census arms, judge calibration configs) |
 | `test/` | their tests |
-| `docs/` | the manuals: [running a Captain crew](docs/captain.md) and [the recommended harness](docs/recommended-harness.md) |
+| `docs/` | the manuals: [Captain tools](docs/captain.md), [the recommended harness](docs/recommended-harness.md), [crew troubleshooting](docs/troubleshooting.md), and the [release-cut runbook](docs/release-cut.md) |
 
 The crew tooling moves here in stages. Code that no public skill calls comes
-first; the steps `/ship`, `/review` and `/autoplan` take only for crews move
+first; the steps `/gstack-ship`, `/review` and `/autoplan` take only for crews move
 after they call it through one switch. Some crew tools stay outside `crew/` for
 now because public code still calls them: `/captain`'s own folder (the skill
 generator reads top-level folders), `gstack-ship-queue`, receipts, the

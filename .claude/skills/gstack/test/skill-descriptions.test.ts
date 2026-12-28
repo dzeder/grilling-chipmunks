@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sentences } from '../lib/skill-triggers';
 import { CONTRACT_CHECKER_SHIPPED, contractFromTemplate, generateContractDoneMeans, parseSkillContract, renderDoneMeans } from '../scripts/resolvers/contract-done-means';
@@ -13,7 +14,7 @@ import { HOST_PATHS } from '../scripts/resolvers/types';
  */
 
 const ROOT = join(import.meta.dir, '..');
-const SKILLS = ['review', 'qa', 'build-check'];
+const SKILLS = ['review', 'build-check'];
 // splitCatalogDescription cuts a longer Claude lead with "...", which drops the end of the when-clause.
 const LEAD_CAP = 200;
 // test/catalog-budget.test.ts PER_SKILL_BYTE_CAP: name + Claude description bytes.
@@ -83,8 +84,7 @@ describe('discovery-target descriptions (GST-1088)', () => {
     ['review this PR', 'review'],
     ['can you look over my diff', 'review'],
     ['review my changes before I merge', 'review'],
-    ['test the site and fix what you find', 'qa'],
-    ['can you qa test this page', 'qa'],
+    ['test the site and fix what you find', null],
     ['run the checks and make it green', 'build-check'],
     ['make the tests pass', 'build-check'],
   ];
@@ -150,7 +150,7 @@ describe('contract-done-means renderer', () => {
     items: [
       { id: 'debug-report', kind: 'report_labels', heading: 'DEBUG REPORT', labels: ['Symptom', 'Root cause', 'Status'] },
       { id: 'specialists-dispatched', kind: 'selected_specialists_dispatched', marker: 'Dispatching N specialists:' },
-      { id: 'adversarial-pass', kind: 'agent_dispatch', match: 'chaos engineer' },
+      { id: 'adversarial-pass', kind: 'agent_dispatch', match: 'defensive-security and chaos engineer' },
     ],
   }, 'fixture/SKILL.md.tmpl');
   const out = renderDoneMeans(all, HOST_PATHS.claude.binDir, true);
@@ -159,13 +159,25 @@ describe('contract-done-means renderer', () => {
     expect(out).toContain('## Done means');
     expect(out).toContain('- ' + BT + 'debug-report' + BT + ': a ' + BT + 'DEBUG REPORT' + BT + ' with Symptom, Root cause and Status filled in (' + BT + 'none: <why>' + BT + " where the skill's own stop rule leaves one empty).");
     expect(out).toContain('- ' + BT + 'specialists-dispatched' + BT + ': the specialist selection printed (' + BT + 'Dispatching N specialists:' + BT + ' ...), then one Agent dispatch per specialist it names (none when a small diff skips them).');
-    expect(out).toContain('- ' + BT + 'adversarial-pass' + BT + ': an Agent dispatch for the adversarial pass, its prompt including "chaos engineer".');
+    expect(out).toContain('- ' + BT + 'adversarial-pass' + BT + ': an Agent dispatch for the adversarial pass, its prompt including "defensive-security and chaos engineer".');
   });
 
-  test('points to check and waive in the routing-and-contracts doc, never the off switch', () => {
-    expect(out).toContain(BT + HOST_PATHS.claude.binDir + '/gstack-skill-contract check' + BT);
+  test('a contract with an inline single-pass limit says so on the specialists line, which the dispatch line below spells out', () => {
+    const specialists = { id: 'specialists-dispatched', kind: 'selected_specialists_dispatched', marker: 'Dispatching N specialists:', large_diff: { marker: 'DIFF_LINES: N', over: 200, names: ['cross-cutting'] } };
+    const audit = { id: 'edge-case-audit', kind: 'agent_dispatch', match: 'defensive-security and chaos engineer', inline_under: { marker: 'PROD_DIFF_LINES: N', under: 100, total_marker: 'DIFF_LINES: N', total_under: 500 } };
+    const render = (items: unknown[]) => renderDoneMeans(parseSkillContract({ version: 1, items }, 'fixture/SKILL.md.tmpl'), HOST_PATHS.claude.binDir, true);
+    const selection = 'the specialist selection printed (' + BT + 'Dispatching N specialists:' + BT + ' ...)';
+    const inline = render([specialists, audit]);
+    expect(inline).toContain('- ' + BT + 'specialists-dispatched' + BT + ': unless inline (below), ' + selection);
+    expect(inline).toContain('plus ' + BT + 'cross-cutting' + BT + ' when ' + BT + 'DIFF_LINES: N' + BT + ' > 200.');
+    expect(inline).toContain('(or inline single-pass when low-risk and ' + BT + 'PROD_DIFF_LINES: N' + BT + ' < 100, ' + BT + 'DIFF_LINES: N' + BT + ' < 500).');
+    expect(render([audit, specialists])).toContain('- ' + BT + 'specialists-dispatched' + BT + ': ' + selection);
+    expect(render([specialists, { ...audit, inline_under: undefined }])).toContain('- ' + BT + 'specialists-dispatched' + BT + ': ' + selection);
+  });
+
+  test('names waive, never check (it needs a transcript path the model does not have) or the off switch', () => {
+    expect(out).not.toContain('gstack-skill-contract check');
     expect(out).toContain(BT + HOST_PATHS.claude.binDir + '/gstack-skill-contract waive <item> --reason "<why>"' + BT);
-    expect(out).toContain('docs/skill-routing-and-contracts.md');
     expect(out).not.toContain('skill_contracts');
   });
 
@@ -198,7 +210,7 @@ describe('contract-done-means renderer', () => {
     });
   }
 
-  test('check and waive appear only once bin/gstack-skill-contract ships', () => {
+  test('waive appears only once bin/gstack-skill-contract ships', () => {
     const shipped = existsSync(join(ROOT, 'bin', 'gstack-skill-contract'));
     expect(CONTRACT_CHECKER_SHIPPED, 'CONTRACT_CHECKER_SHIPPED in scripts/resolvers/contract-done-means.ts must be ' + shipped + ' while bin/gstack-skill-contract ' + (shipped ? 'exists' : 'is missing') + '. Fix: set it, then bun run gen:skill-docs').toBe(shipped);
     for (const skill of ['review']) {
@@ -208,13 +220,12 @@ describe('contract-done-means renderer', () => {
     expect(renderDoneMeans(all, HOST_PATHS.claude.binDir, false)).not.toContain('gstack-skill-contract');
   });
 
-  test('check and waive run the checker through the host-resolved bin path, like every other gstack bin', () => {
+  test('waive runs the checker through the host-resolved bin path, like every other gstack bin', () => {
     for (const skill of ['review']) {
       for (const [host, paths] of Object.entries(HOST_PATHS)) {
         const out = generateContractDoneMeans({ skillName: skill, tmplPath: join(ROOT, skill, 'SKILL.md.tmpl'), host, paths } as unknown as Parameters<typeof generateContractDoneMeans>[0]);
-        for (const command of ['check', 'waive']) {
-          expect(out, skill + ' on ' + host + ': the Done-means list must run ' + paths.binDir + '/gstack-skill-contract ' + command + '. Fix: render ctx.paths.binDir in scripts/resolvers/contract-done-means.ts, then bun run gen:skill-docs').toContain(paths.binDir + '/gstack-skill-contract ' + command);
-        }
+        expect(out, skill + ' on ' + host + ': the Done-means list must run ' + paths.binDir + '/gstack-skill-contract waive. Fix: render ctx.paths.binDir in scripts/resolvers/contract-done-means.ts, then bun run gen:skill-docs').toContain(paths.binDir + '/gstack-skill-contract waive');
+        expect(out, skill + ' on ' + host + ': every checker command in the list must run as written').not.toContain('gstack-skill-contract check');
         expect(out.match(/\u0060gstack-skill-contract /g), skill + ' on ' + host + ': a bare gstack-skill-contract is not on PATH in a standard install').toBeNull();
       }
       expect(read(skill + '/SKILL.md')).toContain(HOST_PATHS.claude.binDir + '/gstack-skill-contract waive');
@@ -222,14 +233,18 @@ describe('contract-done-means renderer', () => {
   });
 
   test('a host that suppresses, or a loadout that excludes, the step an item checks leaves that item out', () => {
-    const render = (host: string, excluded: string[] = []) => generateContractDoneMeans({ skillName: 'review', tmplPath: join(ROOT, 'review', 'SKILL.md.tmpl'), host, paths: HOST_PATHS[host], modules: excluded.length ? { name: 'test', excluded: new Set(excluded) } : undefined } as unknown as Parameters<typeof generateContractDoneMeans>[0]);
+    const tmplPath = join(mkdtempSync(join(tmpdir(), 'contract-')), 'SKILL.md.tmpl');
+    writeFileSync(tmplPath, readFileSync(join(ROOT, 'review', 'SKILL.md.tmpl'), 'utf8').replace('  items:\n', m => m + `    - { id: cross-cutting, kind: agent_dispatch, match: authorized defensive-security review, task_name: cross-cutting }
+    - { id: outside-voice, kind: outside_voice, pass: edge-case }
+`));
+    const render = (host: string, excluded: string[] = []) => generateContractDoneMeans({ skillName: 'review', tmplPath, host, paths: HOST_PATHS[host], modules: excluded.length ? { name: 'test', excluded: new Set(excluded) } : undefined } as unknown as Parameters<typeof generateContractDoneMeans>[0]);
     const ids = (host: string, excluded: string[] = []) => [...render(host, excluded).matchAll(/^- \u0060([a-z-]+)\u0060:/gm)].map(m => m[1]);
-    expect(ids('claude', ['section:review/review-army', 'section:review/adversarial'])).toEqual(['review-report']);
-    expect(ids('claude')).toEqual(['specialists-dispatched', 'adversarial-pass', 'review-report']);
-    expect(ids('codex')).toEqual(['adversarial-pass', 'review-report']);
-    expect(ids('hermes')).toEqual(['review-report']);
-    expect(render('codex')).toContain('- ' + BT + 'adversarial-pass' + BT + ': a ' + BT + 'spawn_agent' + BT + ' (' + BT + 'task_name: adversarial' + BT + '), its prompt including "Think like an attacker and a chaos engineer".');
-    expect(render('claude')).toContain('- ' + BT + 'adversarial-pass' + BT + ': an Agent dispatch for the adversarial pass, its prompt including "Think like an attacker and a chaos engineer".');
+    expect(ids('claude', ['section:review/review-army', 'section:review/edge-case-audit'])).toEqual(['review-report']);
+    expect(ids('claude')).toEqual(['cross-cutting', 'outside-voice', 'review-report']);
+    expect(ids('codex')).toEqual(['cross-cutting', 'review-report']);
+    expect(ids('hermes')).toEqual(['cross-cutting', 'review-report']);
+    expect(render('codex')).toContain('- ' + BT + 'cross-cutting' + BT + ': a ' + BT + 'spawn_agent' + BT + ' (' + BT + 'task_name: cross-cutting' + BT + ', ' + BT + 'fork_turns: "none"' + BT + ')');
+    expect(render('claude')).toContain('- ' + BT + 'cross-cutting' + BT + ': an Agent dispatch for the cross cutting, its prompt including "authorized defensive-security review"');
     expect(renderDoneMeans({ version: 1, items: [] }, HOST_PATHS.claude.binDir)).toBe('');
   });
 

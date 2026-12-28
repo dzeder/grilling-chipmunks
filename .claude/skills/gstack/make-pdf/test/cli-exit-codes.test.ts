@@ -67,7 +67,11 @@ beforeAll(() => {
       "  repl)",
       '    case "$2" in',
       '      *ASIDE_READY*) echo "ASIDE_READY /fake/aside/session" ;;',
-      '      *) echo "ReferenceError: openTab is not defined" ;;',
+      "      *)",
+      '        rest="${2#*GSTACK_BRIDGE_UNAVAILABLE }"',
+      '        nonce="${rest%% *}"',
+      '        [ "$rest" != "$2" ] && [ -n "$nonce" ] && echo "GSTACK_BRIDGE_UNAVAILABLE $nonce ReferenceError: openTab is not defined"',
+      '        echo "ReferenceError: openTab is not defined" ;;',
       "    esac ;;",
       "esac",
       "exit 0",
@@ -280,6 +284,19 @@ describe("cli.ts exit codes end to end (no stubs, no browser touched)", () => {
     expect(badTo.code).toBe(ExitCode.BadArgs);
     expect(badTo.stderr).toContain("invalid --to 'xml'");
     expect(badTo.stdout).toBe("");
+  });
+
+  test("--style: an unknown or missing value exits 1; the value is case-insensitive", () => {
+    const bad = runCli(["generate", inputMd, "--style", "bogus"]);
+    expect(bad.code).toBe(ExitCode.BadArgs);
+    expect(bad.stderr).toContain("$P generate: invalid --style (got 'bogus'). Expected swiss or plain, for example --style plain.");
+    const bare = runCli(["generate", inputMd, "--style"]);
+    expect(bare.code).toBe(ExitCode.BadArgs);
+    expect(bare.stderr).toContain("invalid --style (got no value)");
+    const out = path.join(tmp, "style-upper.html");
+    const upper = runCli(["generate", inputMd, out, "--to", "html", "--style", "PLAIN", "--quiet"]);
+    expect(upper.code).toBe(ExitCode.Success);
+    expect(fs.readFileSync(out, "utf8")).not.toContain("--swiss-field");
   });
 
   test("exit 0 paths: no arguments prints usage (stderr); version prints VERSION on stdout only", () => {

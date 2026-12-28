@@ -13,11 +13,12 @@ import { classifyGate } from '../lib/ship-queue-train-verdict';
 import { buildRunManifest, type PaidRunManifest } from '../../scripts/lib/paid-plan';
 import { buildReceipt } from '../../lib/tree-receipt';
 import {
-  FULL_GATE_USD, MAX_BISECT_CASES, MAX_PREFIXES, bisectMatrix, buildTrainRecord, fullGateCases, gitIn, routeDispatch, runBisectPrefix,
-  screenSummary, stampFreeTree, trainPrefixes, type BisectPlan, type RouteInput,
+  FULL_GATE_USD, MAX_BISECT_CASES, MAX_PREFIXES, bisectMatrix, buildTrainRecord, evalDirCostUsd, fullGateCases, gitIn, routeDispatch, runBisectPrefix,
+  screenSummary, stampFreeTree, sumKnownCosts, trainPrefixes, type BisectPlan, type RouteInput,
 } from '../scripts/train-gate';
 import { loadPolicyFromHead } from '../../lib/ship-policy';
 import { LLM_JUDGE_TOUCHFILES } from '../../test/helpers/touchfiles-data';
+import { appendSessionLedger, sessionKey } from '../../test/helpers/session-ledger';
 import { cleanup, makeFixtureRepo, type FixtureRepo } from '../../test/helpers/restamp-fixture';
 import { TRAIN_POLICY } from '../../test/helpers/ship-queue-train-fixture';
 
@@ -54,18 +55,11 @@ describe('routeDispatch: every run keeps its mode, and train inputs are validate
     expect((route({ ...screen, trainPolicy: false }) as { error: string }).error).toContain('needs a train block');
   });
 
-  // Value: protects=the release gate's bisect (crew/lib/release-gate.ts) routes on its own release-gate/<id> ref under a release_gate policy, names its own
-  // prefix artifact, keeps every train bisect check (nonce, head, cases, prefixes), and is refused without the policy or on any other ref;
-  // fails_when=a release bisect needs a train block (it stops working once trains go), a release-gate/ ref routes without a release_gate policy, or a
-  // train/ bisect starts accepting the release policy alone; why_new=the bisect test below covers train/<nonce> only; seam=none; no_claim=a live run
-  test('a release bisect runs on release-gate/<id> under a release_gate policy, with the train checks and its own artifact', () => {
-    const bisect = { nonce: bisectNonce, refName: 'release-gate/abc123-aaaaaaaaaaaa', expectedSha: A, cases: 'case-a', prefixShas: B, releasePolicy: true };
-    expect(route(bisect)).toEqual({ mode: 'bisect', cases: ['case-a'], prefixes: [B], artifact: 'gstack-release-record' });
-    expect((route({ ...bisect, releasePolicy: false, trainPolicy: true }) as { error: string }).error).toContain('needs a release_gate block');
-    expect((route({ ...bisect, prefixShas: C }) as { error: string }).error).toContain('is not an ancestor');
-    expect((route({ ...bisect, expectedSha: B }) as { error: string }).error).toContain('is not the train head');
-    expect((route({ ...bisect, refName: 'train/t1', trainPolicy: false }) as { error: string }).error).toContain('needs a train block');
-    expect((route({ ...bisect, refName: 'main' }) as { error: string }).error).toContain('runs on train/<nonce>');
+  test('a release gate rerun names cases and plans like any other dispatch; cases on any other nonce still need a bisect', () => {
+    const rerun = { nonce: `gate.backstop-${A.slice(0, 12)}-${A.slice(0, 12)}-abc123`, evalsAll: false, cases: 'case-a' };
+    expect(route(rerun)).toEqual({ mode: 'dispatch', cases: [], prefixes: [] });
+    expect((route({ ...rerun, nonce: '' }) as { error: string }).error).toContain('a bisect needs a bisect nonce');
+    expect((route({ ...rerun, prefixShas: B }) as { error: string }).error).toContain('a bisect needs a bisect nonce');
   });
 
   test('a bisect needs a bisect nonce on train/<nonce>, the train head, plan case ids and ancestor prefixes', () => {
@@ -310,7 +304,7 @@ describe('bisect: one executor per prefix, one trial per case', () => {
   test('each prefix writes the record T1 reads; a case that leaves no verdict is INCOMPLETE; a wrong checkout refuses', async () => {
     const record = await runBisectPrefix(plan, 2, { rootDir: scratch, evalDir: path.join(scratch, 'bisect'), checkedOut: B,
       runCase: async (id) => { if (id === 'case-b') throw new Error('runner crashed'); return { status: 'FAIL', redClass: 'VERDICT' }; } });
-    expect(record).toEqual({ schema: 1, kind: 'train-bisect-prefix', nonce: 'gate.bisect-x', prefix_sha: B, checked_out_sha: B, panels: [
+    expect(record).toEqual({ schema: 1, kind: 'train-bisect-prefix', nonce: 'gate.bisect-x', prefix_sha: B, checked_out_sha: B, cost_usd: null, panels: [
       { case: 'case-a', kind: 'rule', status: 'FAIL', red_class: 'VERDICT', cost_usd: null },
       { case: 'case-b', kind: 'judge', status: 'INCOMPLETE', red_class: 'INCOMPLETE', cost_usd: null }] });
     await expect(runBisectPrefix(plan, 1, { rootDir: scratch, evalDir: scratch, checkedOut: B, runCase: async () => ({ status: 'PASS', redClass: null }) })).rejects.toThrow('not its prefix');
@@ -333,6 +327,75 @@ describe('bisect: one executor per prefix, one trial per case', () => {
     const kept = await runBisectPrefix(plan, 1, { rootDir: scratch, evalDir: path.join(scratch, 'bisect-never'), checkedOut: A, runCase: never.runCase });
     expect(kept.panels.map(p => [p.case, p.status, p.red_class])).toEqual([['case-a', 'FAIL', 'INFRA'], ['case-b', 'INCOMPLETE', 'INCOMPLETE']]);
     expect(never.calls).toHaveLength(2);
+  });
+
+  test('bisect prefix records API cost from eval artifacts and sums rule-16 rerun spend', async () => {
+    const evalBase = path.join(scratch, 'bisect-cost');
+    const calls: string[] = [];
+    const record = await runBisectPrefix(plan, 1, {
+      rootDir: scratch,
+      evalDir: evalBase,
+      checkedOut: A,
+      runCase: async (id, _kind, evalDir) => {
+        calls.push(path.basename(evalDir));
+        const shardDir = path.join(evalDir, 'shards', 'shard-1');
+        fs.mkdirSync(shardDir, { recursive: true });
+        if (id === 'case-a' && !evalDir.endsWith('.rerun')) {
+          fs.writeFileSync(path.join(shardDir, 'e2e-20261207.json'), JSON.stringify({
+            tests: [{ name: 'case-a', cost_usd: 1.25 }],
+          }));
+          return { status: 'FAIL', redClass: 'VERDICT' };
+        }
+        if (id === 'case-a' && evalDir.endsWith('.rerun')) {
+          fs.writeFileSync(path.join(shardDir, 'e2e-20261207-rerun.json'), JSON.stringify({
+            tests: [{ name: 'case-a', cost_usd: 0.85 }],
+          }));
+          return { status: 'PASS', redClass: null };
+        }
+        appendSessionLedger({
+          key: sessionKey('claude-p', 'case-b'), case: 'case-b', runner: 'claude-p', started_at: '2026-12-07T00:00:00Z',
+          elapsed_ms: 12000, end: 'session_timeout', billed: false, streamed_cost_usd: 0.42,
+        }, { GSTACK_EVAL_DIR: shardDir });
+        return { status: 'PASS', redClass: null };
+      },
+    });
+    expect(calls).toEqual(['case-a', 'case-a.rerun', 'case-b']);
+    expect(record.cost_usd).toBe(2.52);
+    expect(record.panels[0]!.cost_usd).toBe(2.1);
+    expect(record.panels[1]!.cost_usd).toBe(0.42);
+    expect(evalDirCostUsd(path.join(scratch, 'missing-dir'), 'case-a')).toBeNull();
+    expect(evalDirCostUsd(path.join(scratch, 'missing-dir'), 'timeline-event-flow')).toBeNull();
+    const emptyDir = path.join(scratch, 'empty-eval');
+    fs.mkdirSync(emptyDir, { recursive: true });
+    expect(evalDirCostUsd(emptyDir, 'timeline-event-flow')).toBe(0);
+    expect(evalDirCostUsd(emptyDir, 'case-a')).toBeNull();
+    expect(sumKnownCosts([])).toBeNull();
+    expect(sumKnownCosts([null, undefined])).toBeNull();
+    expect(sumKnownCosts([1.105, 0.25, null])).toBeNull();
+    expect(sumKnownCosts([1.105, 0.25])).toBe(1.36);
+    const mixedDir = path.join(scratch, 'mixed-eval');
+    const knownSub = path.join(mixedDir, 'known');
+    const unknownSub = path.join(mixedDir, 'unknown');
+    fs.mkdirSync(knownSub, { recursive: true });
+    fs.mkdirSync(unknownSub, { recursive: true });
+    fs.writeFileSync(path.join(knownSub, 'e2e-20261207.json'), JSON.stringify({ tests: [{ name: 'case-a', cost_usd: 1.5 }] }));
+    fs.writeFileSync(path.join(unknownSub, 'e2e-20261207.json'), JSON.stringify({ tests: [{ name: 'case-a', cost_known: false }] }));
+    expect(evalDirCostUsd(mixedDir, 'case-a')).toBeNull();
+
+    // Unreadable/non-directory evalDir returns null instead of throwing and converting a completed bisect verdict into INCOMPLETE.
+    const notADir = path.join(scratch, 'not-a-dir');
+    fs.writeFileSync(notADir, 'not a directory');
+    expect(evalDirCostUsd(notADir, 'case-a')).toBeNull();
+    const guardedEvalRoot = path.join(scratch, 'guarded-bisect');
+    fs.mkdirSync(guardedEvalRoot, { recursive: true });
+    fs.writeFileSync(path.join(guardedEvalRoot, 'case-a'), 'blocks readdirSync with ENOTDIR');
+    const guarded = await runBisectPrefix(
+      { schema: 1, nonce: 'gate.bisect-guard', cases: [{ id: 'case-a', kind: 'rule' }], prefixes: [B] },
+      1,
+      { rootDir: scratch, evalDir: guardedEvalRoot, checkedOut: B, runCase: async () => ({ status: 'PASS', redClass: null }) },
+    );
+    expect(guarded.panels[0]).toEqual({ case: 'case-a', kind: 'rule', status: 'PASS', red_class: null, cost_usd: null });
+    expect(guarded.cost_usd).toBeNull();
   });
 });
 

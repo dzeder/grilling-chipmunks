@@ -13,8 +13,8 @@ export const CODEX_SUBAGENT_CALL = "`spawn_agent` with `fork_turns: \"none\"`, t
 const codex = defineHost({
   name: 'codex',
   displayName: 'OpenAI Codex CLI',
-  tier: 'experimental',
-  capabilities: { toolExecution: true, questions: 'prose', planMode: false, delegation: false, browser: true, safetyHooks: 'advisory' },
+  tier: 'full',
+  capabilities: { toolExecution: true, questions: 'prose', planMode: false, delegation: false, browser: true, safetyHooks: 'enforced' },
   cliAliases: ['agents'],
   defaultModel: 'gpt',
 
@@ -33,17 +33,23 @@ const codex = defineHost({
   // sets its default_prompt, else "Use <name> for this task."). Codex also
   // gets a repo-local sidecar at
   // .agents/skills/gstack (symlinked runtime assets: bin, lib, browse, review,
-  // qa, design/dist, make-pdf/dist, ETHOS.md) — that behavior lives in setup's
+  // design/dist, make-pdf/dist, ETHOS.md) — that behavior lives in setup's
   // create_agents_sidecar, not here.
   generation: {
     generateMetadata: true,
     skipSkills: ['codex'],
   },
 
-  // Non-mechanical rewrites: the global path becomes $GSTACK_ROOT (resolved by
-  // the preamble env vars), plus an extra review-path rewrite the derived trio
-  // doesn't cover.
+  // Non-mechanical rewrites: the global path (~, $HOME, ${HOME}) becomes
+  // $GSTACK_ROOT (resolved by the preamble env vars), gstack-upgrade resolves
+  // the checkout behind the runtime root via .source-path, and the remaining
+  // relative paths target .agents/skills.
   pathRewrites: [
+    { from: 'if [ -d "$HOME/.claude/skills/gstack/.git" ]', to: 'if _SRC=$(cat "$GSTACK_ROOT/.source-path" 2>/dev/null) && [ -n "$_SRC" ] && [ -e "$_SRC/.git" ]' },
+    { from: 'elif [ -d "$HOME/.claude/skills/gstack" ]; then\n  INSTALL_TYPE="vendored-global"\n  INSTALL_DIR="$HOME/.claude/skills/gstack"', to: 'elif _SRC=$(cat "$GSTACK_ROOT/.source-path" 2>/dev/null) && [ -n "$_SRC" ] && [ -d "$_SRC" ] && [ ! -e "$_SRC/.git" ]; then\n  INSTALL_TYPE="vendored-global"\n  INSTALL_DIR="$_SRC"' },
+    { from: 'INSTALL_DIR="$HOME/.claude/skills/gstack"', to: 'INSTALL_DIR="$_SRC"' },
+    { from: '${HOME}/.claude/skills/gstack', to: '$GSTACK_ROOT' },
+    { from: '$HOME/.claude/skills/gstack', to: '$GSTACK_ROOT' },
     { from: '~/.claude/skills/gstack', to: '$GSTACK_ROOT' },
     { from: '.claude/skills/gstack', to: '.agents/skills/gstack' },
     { from: '.claude/skills/review', to: '.agents/skills/gstack/review' },
@@ -52,7 +58,7 @@ const codex = defineHost({
   ],
 
   // Outside-review resolvers route to Claude Code; Review Army has its own restriction.
-  suppressedResolvers: ['REVIEW_ARMY', ...GBRAIN_RESOLVERS],
+  suppressedResolvers: [...GBRAIN_RESOLVERS],
 
   // #4476: Codex has no Agent tool. The template sites that spell out Claude Code's
   // Agent call, and {{FOREGROUND_DISPATCH_NOTE}}, become Codex's spawn_agent and
@@ -68,6 +74,7 @@ const codex = defineHost({
     '(via Agent tool):': '(via `spawn_agent`):',
     'verbatim as the Agent prompt:': 'verbatim as the prompt:',
     'not the Agent prompt.': 'not the prompt.',
+    'A review-only request: run item 1 `--read-only`, skip to Step 5.8, edit nothing.': 'A review-only request: run item 1 `--read-only`, skip to Step 5.8, edit nothing. It is one only when the person says so ("change nothing"); naming this skill and nothing else asks for the fixes too.',
     'through the Agent tool (a plain Read': "through Codex's `spawn_agent` (`fork_turns: \"none\"`) and `wait_agent` (a plain Read",
   },
 

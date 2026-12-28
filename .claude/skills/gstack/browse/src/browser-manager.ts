@@ -17,17 +17,18 @@
 
 import type { ChildProcess } from 'node:child_process';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { chromium, type Browser, type BrowserContext, type BrowserContextOptions, type Page, type Locator, type Cookie } from 'playwright';
+import { chromium, type Browser, type BrowserContext, type BrowserContextOptions, type Page, type Request, type Locator, type Cookie } from 'playwright';
 import { writeSecureFile, mkdirSecure } from './file-permissions';
-import { addConsoleEntry, addNetworkEntry, addDialogEntry, networkBuffer, type DialogEntry } from './buffers';
+import { addConsoleEntry, addNetworkEntry, addDialogEntry, type DialogEntry, type NetworkEntry } from './buffers';
 import { emitActivity } from './activity';
 import { validateNavigationUrl, blockedNavigationReason } from './url-validation';
-import { TabSession, type DeviceProfile, type RefEntry } from './tab-session';
+import { TabSession, type DeviceProfile, type RefEntry, type SnapshotBaseline } from './tab-session';
 import { resolveChromiumProfile, cleanSingletonLocks, resolveConfig } from './config';
-import { ensureProjectProfile } from './chromium-profiles';
+import { claimProfile, ensureProjectProfile } from './chromium-profiles';
 import { launchWithXProtectHeal } from './xprotect-heal';
 import { explainSandboxFailure, sandboxBlockedByHost, shouldEnableChromiumSandbox } from './chromium-sandbox';
 import { DIRECT_PROXY_ARG, forcesDirect } from './proxy-config';
+import { assertPublicOnlyLaunch, WEBRTC_PROXIED_ONLY_ARG } from './public-only';
 import { readPidStartTime, shouldSpawnXvfb, spawnFreeXvfb, xvfbInstallHint, type XvfbHandle } from './xvfb';
 import { withCdpSession } from './cdp-bridge';
 import { applyDevice } from './device-emulation';
@@ -56,6 +57,24 @@ export function headlessGpuArgs(platform: string, env: NodeJS.ProcessEnv): strin
     '--disable-gpu-compositing',
     '--disable-gpu-watchdog',
   ];
+}
+
+/**
+ * Silent-by-default audio for automated headless browser runs: Chromium can
+ * still open host audio streams in headless mode unless `--mute-audio` is
+ * passed, causing unattended QA and visual checks to play sound on host
+ * speakers. Set `GSTACK_BROWSE_AUDIO=1` (or `true`/`on`) to opt out when
+ * explicitly testing audio playback. Deliberately NOT in
+ * `buildGStackLaunchArgs`: interactive headed / GStack Browser sessions keep
+ * audio enabled.
+ */
+export function headlessAudioEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = (env.GSTACK_BROWSE_AUDIO || '').trim().toLowerCase();
+  return v === '1' || v === 'true' || v === 'on';
+}
+
+export function headlessAudioArgs(env: NodeJS.ProcessEnv = process.env): string[] {
+  return headlessAudioEnabled(env) ? [] : ['--mute-audio'];
 }
 
 /**
@@ -345,7 +364,12 @@ export class BrowserManager {
   // points this at the local bridge (socks5://127.0.0.1:<bridgePort>); for
   // HTTP/HTTPS or unauth SOCKS5, it's the upstream URL directly.
   private proxyConfig: { server: string; bypass?: string; username?: string; password?: string } | null = null;
+  /** Public-only mode (#4812): the guard's (or trusted upstream's) proxy server, or null when off. */
+  private publicOnlyServer: string | null = null;
+  /** Public-only with the guard as Chromium's proxy (a SOCKS5 server there is always the guard), not a trusted HTTP(S) upstream. */
+  private publicOnlyGuarded = false;
   private pages: Map<number, Page> = new Map();
+  private pendingPageTabIds: WeakMap<Page, number> = new WeakMap();
   private tabSessions: Map<number, TabSession> = new Map();
   private activeTabId: number = 0;
   /**
@@ -493,7 +517,7 @@ export class BrowserManager {
   private tabGuardrailHardHit = false;
 
   /**
-   * Called from context.on('page') after a new tab is tracked. Emits at
+   * Called after a tab that a page or the user opened is tracked. Emits at
    * most one activity entry per upward crossing of each threshold.
    */
   private checkTabGuardrails(): void {
@@ -563,7 +587,7 @@ export class BrowserManager {
 
   /**
    * Find the gstack Chrome extension directory.
-   * Checks: repo root /extension, global install, dev install.
+   * Checks: the override, this install, the global install. Never the opened project.
    */
   private findExtensionPath(): string | null {
     const fs = require('fs');
@@ -575,15 +599,6 @@ export class BrowserManager {
       path.resolve(__dirname, '..', '..', 'extension'),
       // Global gstack install
       path.join(process.env.HOME || '', '.claude', 'skills', 'gstack', 'extension'),
-      // Git repo root (detected via BROWSE_STATE_FILE location)
-      (() => {
-        const stateFile = process.env.BROWSE_STATE_FILE || '';
-        if (stateFile) {
-          const repoRoot = path.resolve(path.dirname(stateFile), '..');
-          return path.join(repoRoot, '.claude', 'skills', 'gstack', 'extension');
-        }
-        return '';
-      })(),
     ].filter(Boolean);
 
     for (const candidate of candidates) {
@@ -607,6 +622,23 @@ export class BrowserManager {
     this.proxyConfig = cfg;
   }
 
+  getProxyConfig() {
+    return this.proxyConfig;
+  }
+
+  /**
+   * Public-only mode (#4812): pin the proxy server.ts just set as the only
+   * one every later launch may use (proxyLaunchArgs checks it).
+   */
+  setPublicOnly(): void {
+    this.publicOnlyServer = this.proxyConfig?.server ?? null;
+    this.publicOnlyGuarded = this.publicOnlyServer?.startsWith('socks5://') ?? false;
+  }
+
+  isPublicOnly(): boolean {
+    return this.publicOnlyServer !== null;
+  }
+
   /**
    * Playwright passes a configured proxy explicitly as --proxy-server, so only
    * a session browse resolved to direct was exposed: `BROWSE_PROXY_URL=direct`
@@ -616,6 +648,10 @@ export class BrowserManager {
    * would otherwise pick a proxy browse did not resolve (forcesDirect).
    */
   private proxyLaunchArgs(): string[] {
+    if (this.publicOnlyServer !== null) {
+      assertPublicOnlyLaunch(this.proxyConfig, this.publicOnlyServer);
+      return [WEBRTC_PROXIED_ONLY_ARG];
+    }
     return !this.proxyConfig && forcesDirect(process.env) ? [DIRECT_PROXY_ARG] : [];
   }
 
@@ -674,6 +710,9 @@ export class BrowserManager {
 
     // #2709: headless-only GPU flags; headed/GBrowser sessions keep the GPU.
     launchArgs.push(...headlessGpuArgs(process.platform, process.env));
+    // Keep automated headless runs silent by default (GSTACK_BROWSE_AUDIO=1 opts out).
+    const audioEnabled = headlessAudioEnabled(process.env);
+    launchArgs.push(...headlessAudioArgs(process.env));
 
     const contextOptions: BrowserContextOptions = {
       viewport: { width: this.currentViewport.width, height: this.currentViewport.height },
@@ -685,6 +724,7 @@ export class BrowserManager {
 
     if (extensionsDir) {
       const profileDir = require('path').join(resolveConfig().stateDir, 'extensions', 'chromium-profile');
+      claimProfile(profileDir);
       require('fs').mkdirSync(profileDir, { recursive: true, mode: 0o700 });
       cleanSingletonLocks(profileDir);
       this.context = await launchWithXProtectHeal(() => chromium.launchPersistentContext(profileDir, {
@@ -705,6 +745,7 @@ export class BrowserManager {
         void handleChromiumDisconnect(this.browser);
       });
       for (const page of this.context.pages()) await page.close().catch(() => {});
+      this.trackOpenedPages(this.context);
       if (Object.keys(this.extraHeaders).length > 0) {
         await this.context.setExtraHTTPHeaders(this.extraHeaders);
       }
@@ -738,6 +779,9 @@ export class BrowserManager {
       // namespaces that aren't available.
       chromiumSandbox: shouldEnableChromiumSandbox(),
       ...(launchArgs.length > 0 ? { args: launchArgs } : {}),
+      // Playwright injects --mute-audio into its headless defaults, so opt-in
+      // playback must filter it out in addition to omitting gstack's own flag.
+      ...(audioEnabled ? { ignoreDefaultArgs: ['--mute-audio'] } : {}),
       ...(executablePath ? { executablePath } : {}),
       ...(this.proxyConfig ? { proxy: this.proxyConfig } : {}),
     }), { usesCustomExecutable: Boolean(executablePath) }).catch(nameCustomChromium).catch(explainSandboxFailure);
@@ -763,6 +807,7 @@ export class BrowserManager {
     }
 
     this.context = await this.browser.newContext(contextOptions);
+    this.trackOpenedPages(this.context);
 
     if (Object.keys(this.extraHeaders).length > 0) {
       await this.context.setExtraHTTPHeaders(this.extraHeaders);
@@ -1242,6 +1287,8 @@ export class BrowserManager {
     this.pages.delete(tabId);
     this.tabSessions.delete(tabId);
     this.tabOwnership.delete(tabId);
+    this.runCodeLeases.delete(tabId);
+    this.quarantinedTabs.delete(tabId);
 
     // Switch to another tab if we closed the active one. A scoped request moves
     // only its own scope, to another tab of the same owner when there is one.
@@ -1349,6 +1396,13 @@ export class BrowserManager {
 
   hasTab(tabId: number): boolean {
     return this.pages.has(tabId);
+  }
+
+  getTabIdForPage(page: Page): number | undefined {
+    for (const [id, p] of this.pages) {
+      if (p === page) return id;
+    }
+    return this.pendingPageTabIds.get(page);
   }
 
   tabsOwnedBy(owner: string): number[] {
@@ -1516,6 +1570,72 @@ export class BrowserManager {
 
   private tabLocks: Map<number, Promise<void>> = new Map();
   private globalCdpLockTail: Promise<void> = Promise.resolve();
+  private runCodeLeases: Map<number, string> = new Map();
+  private runCodeActiveWorkers: Set<number> = new Set();
+  private activeTabMutations: Map<number, number> = new Map();
+  private activeContextReplacements = 0;
+  private quarantinedTabs: Map<number, string> = new Map();
+
+  beginTabMutation(tabId: number): void {
+    this.activeTabMutations.set(tabId, (this.activeTabMutations.get(tabId) ?? 0) + 1);
+  }
+
+  endTabMutation(tabId: number): void {
+    const next = (this.activeTabMutations.get(tabId) ?? 0) - 1;
+    if (next <= 0) this.activeTabMutations.delete(tabId);
+    else this.activeTabMutations.set(tabId, next);
+  }
+
+  beginContextReplacement(): void {
+    this.activeContextReplacements += 1;
+  }
+
+  endContextReplacement(): void {
+    this.activeContextReplacements = Math.max(0, this.activeContextReplacements - 1);
+  }
+
+  hasAnyRunCodeLease(): boolean {
+    return this.runCodeLeases.size > 0;
+  }
+
+  getFirstRunCodeLeaseTabId(): number | null {
+    return this.runCodeLeases.keys().next().value ?? null;
+  }
+
+  /** Acquire the dedicated per-tab run-code lease (non-blocking, refuses if another run-code, mutation, or context rebuild is in flight). */
+  acquireRunCodeLease(tabId: number, runId: string): boolean {
+    if (this.runCodeLeases.has(tabId) || (this.activeTabMutations.get(tabId) ?? 0) > 0 || this.activeContextReplacements > 0) return false;
+    this.runCodeLeases.set(tabId, runId);
+    return true;
+  }
+
+  releaseRunCodeLease(tabId: number, runId: string): void {
+    if (this.runCodeLeases.get(tabId) === runId) {
+      this.runCodeLeases.delete(tabId);
+      this.runCodeActiveWorkers.delete(tabId);
+    }
+  }
+
+  setRunCodeWorkerActive(tabId: number, active: boolean): void {
+    if (active) this.runCodeActiveWorkers.add(tabId);
+    else this.runCodeActiveWorkers.delete(tabId);
+  }
+
+  isRunCodeWorkerActive(tabId: number): boolean {
+    return this.runCodeActiveWorkers.has(tabId);
+  }
+
+  isTabBusyWithRunCode(tabId: number): boolean {
+    return this.runCodeLeases.has(tabId);
+  }
+
+  quarantineTab(tabId: number, reason: string): void {
+    this.quarantinedTabs.set(tabId, reason);
+  }
+
+  getTabQuarantineReason(tabId: number): string | null {
+    return this.quarantinedTabs.get(tabId) ?? null;
+  }
 
   /**
    * Acquire the per-tab CDP lock with a timeout. Returns a release fn.
@@ -1721,11 +1841,11 @@ export class BrowserManager {
   }
 
   // ─── Snapshot Diffing (delegates to active session) ─────────
-  setLastSnapshot(text: string | null) {
-    this.getActiveSession().setLastSnapshot(text);
+  setLastSnapshot(snapshot: SnapshotBaseline | null) {
+    this.getActiveSession().setLastSnapshot(snapshot);
   }
 
-  getLastSnapshot(): string | null {
+  getLastSnapshot(): SnapshotBaseline | null {
     return this.getActiveSession().getLastSnapshot();
   }
 
@@ -1793,14 +1913,17 @@ export class BrowserManager {
     this.activeTabId = activeBefore;
     const session = new TabSession(page);
     if (listenerId === undefined) this.wirePageEvents(page);
+    this.pendingPageTabIds.set(page, tabId);
     try {
       if (loaded) await session.setTabContent(loaded.html, { waitUntil: loaded.waitUntil });
       else if (url !== 'about:blank') await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 15000 });
     } catch (err) {
+      this.pendingPageTabIds.delete(page);
       await page.close().catch(() => {});
       throw err;
     }
     this.pages.set(tabId, page);
+    this.pendingPageTabIds.delete(page);
     this.tabSessions.set(tabId, session);
     await pinned.close().catch(() => {});
     await page.bringToFront().catch(() => {});
@@ -1813,6 +1936,10 @@ export class BrowserManager {
     if (this.context) {
       await this.context.setExtraHTTPHeaders(this.extraHeaders);
     }
+  }
+
+  getExtraHeaders(): Readonly<Record<string, string>> {
+    return this.extraHeaders;
   }
 
   // ─── User Agent ────────────────────────────────────────────
@@ -2048,6 +2175,7 @@ export class BrowserManager {
         contextOptions.userAgent = this.customUserAgent;
       }
       this.context = await this.browser.newContext(contextOptions);
+      this.trackOpenedPages(this.context);
 
       // Re-apply stealth: newContext() is a fresh context with no init scripts,
       // so a useragent / viewport --scale rebuild would otherwise drop the
@@ -2080,6 +2208,7 @@ export class BrowserManager {
           contextOptions.userAgent = this.customUserAgent;
         }
         this.context = await this.browser!.newContext(contextOptions);
+        this.trackOpenedPages(this.context);
         // Stealth applies to the fallback blank context too.
         const { applyStealth } = await import('./stealth');
         await applyStealth(this.context);
@@ -2161,6 +2290,7 @@ export class BrowserManager {
    *   If step 2 fails → return error, headless browser untouched
    */
   async handoff(message: string): Promise<string> {
+    if (this.publicOnlyServer !== null) throw new Error("public-only mode cannot hand off to the headed browser yet. fix: run 'browse disconnect' and start browse without --public-only or BROWSE_PUBLIC_ONLY to hand off");
     if (this.handoffPending) return this.handoffPending;
     this.handoffPending = this.promoteToHeaded(message);
     try { return await this.handoffPending; }
@@ -2185,6 +2315,7 @@ export class BrowserManager {
     // 2. Launch new headed browser with extension (same as launchHeaded)
     //    Uses launchPersistentContext so the extension auto-loads.
     let newContext: BrowserContext;
+    const profileNotes: string[] = [];
     try {
       await this.ensureHeadedDisplay();
       const fs = require('fs');
@@ -2214,7 +2345,7 @@ export class BrowserManager {
       // ignoring $CHROMIUM_PROFILE / $GSTACK_HOME and skipping the lock
       // cleanup — the third shipped drift between the three launch paths.
       const userDataDir = resolveChromiumProfile();
-      ensureProjectProfile(userDataDir);
+      ensureProjectProfile(userDataDir, note => profileNotes.push(note));
       fs.mkdirSync(userDataDir, { recursive: true });
       cleanSingletonLocks(userDataDir);
 
@@ -2269,7 +2400,7 @@ export class BrowserManager {
       if (!previousDisplay) this.closeOwnedDisplay();
       if (this.closing) return 'ERROR: Browser is shutting down';
       const msg = err instanceof Error ? err.message : String(err);
-      return `ERROR: Cannot open headed browser — ${msg}. Headless browser still running.`;
+      return [`ERROR: Cannot open headed browser — ${msg}. Headless browser still running.`, ...profileNotes].join('\n');
     }
 
     const previous = {
@@ -2288,6 +2419,7 @@ export class BrowserManager {
       this.pages = new Map();
       this.tabSessions = new Map();
       this.tabOwnership = new Map();
+      this.trackOpenedPages(newContext);
 
       // Same Layer C stealth as launch()/launchHeaded(). Must run BEFORE
       // restoreState() navigates so the init scripts apply to the restored
@@ -2324,6 +2456,7 @@ export class BrowserManager {
 
       return [
         `HANDOFF: Browser opened at ${currentUrl}`,
+        ...profileNotes,
         ...(this.xvfb ? ['DISPLAY: Off-screen Xvfb; a separate remote desktop is required for human interaction.'] : []),
         `MESSAGE: ${message}`,
         `STATUS: Waiting for user. Run 'resume' when done.`,
@@ -2337,7 +2470,7 @@ export class BrowserManager {
       if (!previousDisplay) this.closeOwnedDisplay();
       if (this.closing) return 'ERROR: Browser is shutting down';
       const msg = err instanceof Error ? err.message : String(err);
-      return `ERROR: Handoff failed during state restore — ${msg}. Headless browser still running.`;
+      return [`ERROR: Handoff failed during state restore — ${msg}. Headless browser still running.`, ...profileNotes].join('\n');
     } finally {
       this.handoffPrevious = null;
     }
@@ -2372,7 +2505,7 @@ export class BrowserManager {
   }
 
   getFailureHint(): string | null {
-    if (this.consecutiveFailures >= 3 && !this.isHeaded) {
+    if (this.consecutiveFailures >= 3 && !this.isHeaded && this.publicOnlyServer === null) {
       return `HINT: ${this.consecutiveFailures} consecutive failures. Consider using 'handoff' to let the user help.`;
     }
     return null;
@@ -2406,6 +2539,7 @@ export class BrowserManager {
     this.navigationGuards.set(page, guard);
     page.on('request', (req) => {
       if (!req.isNavigationRequest()) return;
+      if (this.publicOnlyGuarded && req.frame() !== page.mainFrame()) return; // #4812: the guard refuses a frame's connection; blanking the tab would let any page hide itself
       const check: Promise<void> = blockedNavigationReason(req.url()).then(async (reason) => {
         if (!reason || page.isClosed()) return;
         guard.blocked = reason;
@@ -2428,17 +2562,80 @@ export class BrowserManager {
     });
   }
 
+  /**
+   * Track every window a page opens (target=_blank, window.open) as a tab of its
+   * opener's owner, without moving the active tab (#5848). A page with no opener
+   * that is still blank is one gstack made with newPage() and registers itself.
+   * launchHeaded() has its own listener.
+   */
+  private trackOpenedPages(context: BrowserContext): void {
+    context.on('page', async (page) => {
+      const blank = page.url() === 'about:blank';
+      const opener = await page.opener();
+      if ((!opener && blank) || this.context !== context) return;
+      const id = this.nextTabId++;
+      this.pendingPageTabIds.set(page, id);
+      const openerId = opener ? this.getTabIdForPage(opener) : undefined;
+      const owner = openerId === undefined ? undefined : this.tabOwnership.get(openerId);
+      // Set before the check below, so revoking the owner during it releases this tab too.
+      if (owner) this.tabOwnership.set(id, owner);
+      this.wirePageEvents(page);
+      // Playwright reports the page after its first response, too late for
+      // guardNavigations to see that request, so check where it landed before listing it.
+      const reason = await blockedNavigationReason(page.url());
+      if (reason) {
+        console.warn(`[browse] ${reason} (pop-up closed)`);
+        await page.close().catch(() => {});
+      }
+      if (reason || page.isClosed() || this.context !== context) {
+        this.tabOwnership.delete(id);
+        return;
+      }
+      this.pages.set(id, page);
+      this.tabSessions.set(id, new TabSession(page));
+      this.pendingPageTabIds.delete(page);
+      console.log(`[browse] New tab detected (id=${id}, total=${this.pages.size})`);
+      this.checkTabGuardrails();
+    });
+  }
+
   // ─── Console/Network/Dialog/Ref Wiring ────────────────────
   private wirePageEvents(page: Page) {
     const pages = this.pages;
+    const pendingPageTabIds = this.pendingPageTabIds;
     const tabSessions = this.tabSessions;
+    const pendingRequests = new Map<Request, NetworkEntry>();
+    const getPageTabId = (): number | undefined => {
+      for (const [id, p] of pages) {
+        if (p === page) return id;
+      }
+      return pendingPageTabIds.get(page);
+    };
+    const formatPageError = (err: unknown): string => {
+      if (err instanceof Error) {
+        if (err.name && err.message && !err.message.startsWith(err.name)) {
+          return `${err.name}: ${err.message}`;
+        }
+        return err.message || err.name || String(err);
+      }
+      if (err && typeof err === 'object' && typeof (err as { message?: unknown }).message === 'string') {
+        const name = typeof (err as { name?: unknown }).name === 'string' ? (err as { name: string }).name : '';
+        const msg = (err as { message: string }).message;
+        return name && msg && !msg.startsWith(name) ? `${name}: ${msg}` : (msg || name);
+      }
+      return String(err);
+    };
     this.guardNavigations(page);
     // Track tab close — remove from pages and sessions maps, switch to another tab
     page.on('close', () => {
+      pendingPageTabIds.delete(page);
+      pendingRequests.clear();
       for (const [id, p] of pages) {
         if (p === page) {
           pages.delete(id);
           tabSessions.delete(id);
+          this.runCodeLeases.delete(id);
+          this.quarantinedTabs.delete(id);
           console.log(`[browse] Tab closed (id=${id}, remaining=${pages.size})`);
           // If the closed tab was active, switch to another
           const remaining = [...pages.keys()];
@@ -2470,6 +2667,20 @@ export class BrowserManager {
 
     // ─── Dialog auto-handling (prevents browser lockup) ─────
     page.on('dialog', async (dialog) => {
+      let owningTabId: number | null = null;
+      for (const [id, p] of this.pages.entries()) {
+        if (p === page) { owningTabId = id; break; }
+      }
+      if (owningTabId !== null && this.isRunCodeWorkerActive(owningTabId)) {
+        addDialogEntry({
+          timestamp: Date.now(),
+          type: dialog.type(),
+          message: dialog.message(),
+          defaultValue: dialog.defaultValue() || undefined,
+          action: 'delegated',
+        });
+        return;
+      }
       const entry: DialogEntry = {
         timestamp: Date.now(),
         type: dialog.type(),
@@ -2477,6 +2688,7 @@ export class BrowserManager {
         defaultValue: dialog.defaultValue() || undefined,
         action: this.dialogAutoAccept ? 'accepted' : 'dismissed',
         response: this.dialogAutoAccept ? (this.dialogPromptText ?? undefined) : undefined,
+        tabId: getPageTabId(),
       };
       addDialogEntry(entry);
 
@@ -2496,28 +2708,40 @@ export class BrowserManager {
         timestamp: Date.now(),
         level: msg.type(),
         text: msg.text(),
+        tabId: getPageTabId(),
+      });
+    });
+
+    page.on('pageerror', (err) => {
+      addConsoleEntry({
+        timestamp: Date.now(),
+        level: 'error',
+        text: `[pageerror] ${formatPageError(err)}`,
+        tabId: getPageTabId(),
       });
     });
 
     page.on('request', (req) => {
-      addNetworkEntry({
+      const entry: NetworkEntry = {
         timestamp: Date.now(),
         method: req.method(),
         url: req.url(),
-      });
+        tabId: getPageTabId(),
+      };
+      pendingRequests.set(req, entry);
+      if (pendingRequests.size > 50_000) {
+        const oldest = pendingRequests.keys().next().value;
+        if (oldest !== undefined) pendingRequests.delete(oldest);
+      }
+      addNetworkEntry(entry);
     });
 
     page.on('response', (res) => {
-      // Find matching request entry and update it (backward scan)
-      const url = res.url();
-      const status = res.status();
-      for (let i = networkBuffer.length - 1; i >= 0; i--) {
-        const entry = networkBuffer.get(i);
-        if (entry && entry.url === url && !entry.status) {
-          networkBuffer.set(i, { ...entry, status, duration: Date.now() - entry.timestamp });
-          break;
-        }
-      }
+      const req = typeof res.request === 'function' ? res.request() : undefined;
+      const entry = req ? pendingRequests.get(req) : undefined;
+      if (!entry) return;
+      entry.status = res.status();
+      entry.duration = Date.now() - entry.timestamp;
     });
 
     // Capture response sizes via requestfinished — but DO NOT call
@@ -2535,23 +2759,26 @@ export class BrowserManager {
     // stretch goal — would reduce per-page listener count from N to 1
     // via Target.setAutoAttach) is deferred. TODOS.md tracks it.
     page.on('requestfinished', async (req) => {
+      const entry = pendingRequests.get(req);
       try {
         const sizes = await req.sizes().catch(() => null);
-        if (!sizes) return;
-        const url = req.url();
-        const size = sizes.responseBodySize ?? 0;
-        for (let i = networkBuffer.length - 1; i >= 0; i--) {
-          const entry = networkBuffer.get(i);
-          if (entry && entry.url === url && !entry.size) {
-            networkBuffer.set(i, { ...entry, size });
-            break;
-          }
-        }
+        if (!sizes || !entry) return;
+        entry.size = sizes.responseBodySize ?? 0;
       } catch {
         // Best-effort: requestfinished fires for aborted/cached requests too,
         // where sizes() is unavailable. Missing size is acceptable; an
         // unbounded throw would noise the console for every cache hit.
+      } finally {
+        pendingRequests.delete(req);
       }
+    });
+
+    page.on('requestfailed', (req) => {
+      const entry = pendingRequests.get(req);
+      pendingRequests.delete(req);
+      if (!entry) return;
+      entry.duration = Date.now() - entry.timestamp;
+      entry.failure = (typeof req.failure === 'function' ? req.failure()?.errorText : undefined) || 'failed';
     });
   }
 }

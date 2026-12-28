@@ -15,7 +15,7 @@ const launchers = {
   perl: Bun.which('perl'),
 };
 
-function run(shell: string, arm: keyof typeof launchers | 'none', mode = 'ready', skip = false, platform = 'Darwin') {
+function run(shell: string, arm: keyof typeof launchers | 'none', mode = 'ready', skip = false, platform = 'Darwin', extraEnv: Record<string, string> = {}) {
   const root = mkdtempSync(join(tmpdir(), 'aside-probe-'));
   const bin = join(root, 'bin');
   mkdirSync(bin);
@@ -42,7 +42,7 @@ esac
     const script = mode === 'hang' ? probe.replaceAll('30 "$@"', '1 "$@"') : probe;
     const result = spawnSync(executable, ['-c', script], {
       encoding: 'utf8', timeout: 5000,
-      env: { HOME: root, PATH: bin, MODE: mode, CALLS: join(root, 'calls'), GSTACK_SKIP_ASIDE: skip ? '1' : '', ...(platform ? { GSTACK_PLATFORM: platform } : {}) },
+      env: { HOME: root, PATH: bin, MODE: mode, CALLS: join(root, 'calls'), GSTACK_SKIP_ASIDE: skip ? '1' : '', ...(platform ? { GSTACK_PLATFORM: platform } : {}), ...extraEnv },
     });
     let calls = '';
     try { calls = readFileSync(join(root, 'calls'), 'utf8'); } catch {}
@@ -50,6 +50,8 @@ esac
     return { output: result.stdout + result.stderr, calls };
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
+
+const SKIPPED = "ASIDE_SKIPPED: GSTACK_SKIP_ASIDE=1 (don't offer Aside)\n";
 
 describe('emitted Aside readiness probe', () => {
   test('research shares the complete setup probe', () => {
@@ -63,9 +65,14 @@ describe('emitted Aside readiness probe', () => {
         expect(result.output).toBe('ASIDE_UNAVAILABLE: bounded probe unavailable\n');
         expect(result.calls).toBe('');
       }
-      for (const result of [run(shell, 'none', 'absent'), run(shell, 'none', 'ready', true)]) {
-        expect(result.output).toBe('NEEDS_ASIDE: Darwin\n');
-        expect(result.calls).toBe('');
+      const absent = run(shell, 'none', 'absent');
+      expect([absent.output, absent.calls]).toEqual(['NEEDS_ASIDE: Darwin\n', '']);
+    });
+    // The skills ask a Mac user to download Aside on NEEDS_ASIDE: Darwin, so an opted-out one must never see that line (#5928).
+    shellTest(`${shell}: GSTACK_SKIP_ASIDE=1 on a Mac says skipped, with Aside absent or installed, and never runs it`, () => {
+      for (const mode of ['absent', 'ready']) {
+        const result = run(shell, 'none', mode, true);
+        expect([result.output, result.calls]).toEqual([SKIPPED, '']);
       }
     });
     shellTest(`${shell}: NEEDS_ASIDE names GSTACK_PLATFORM, else the kernel uname reports`, () => {
@@ -87,8 +94,8 @@ describe('emitted Aside readiness probe', () => {
         expect(result.calls).not.toContain('--version');
       });
       armTest(`${shell}/${arm}: absent and skipped never invoke Aside`, () => {
-        for (const result of [run(shell, arm, 'absent'), run(shell, arm, 'ready', true)]) {
-          expect(result.output).toBe('NEEDS_ASIDE: Darwin\n');
+        for (const [result, output] of [[run(shell, arm, 'absent'), 'NEEDS_ASIDE: Darwin\n'], [run(shell, arm, 'ready', true), SKIPPED]] as const) {
+          expect(result.output).toBe(output);
           expect(result.calls).toBe('');
         }
       });
@@ -111,5 +118,21 @@ describe('emitted Aside readiness probe', () => {
         expect(run(shell, arm, 'hang').output).toBe('ASIDE_TIMEOUT: probe deadline exceeded\n');
       });
     }
+  }
+});
+
+describe('the Aside probe under BROWSE_PUBLIC_ONLY (#4812)', () => {
+  for (const shell of shells) {
+    const shellTest = Bun.which(shell) && launchers.timeout ? test : test.skip;
+    shellTest(`${shell}: on, or any value browse rejects, skips Aside without calling it; off and unset keep the probe`, () => {
+      for (const value of ['1', 'true', 'on', 'TRUE', 'yes', ' 1']) {
+        const r = run(shell, 'timeout', 'ready', false, 'Darwin', { BROWSE_PUBLIC_ONLY: value });
+        expect(r.output).toBe('ASIDE_SKIPPED: BROWSE_PUBLIC_ONLY\n');
+        expect(r.calls).toBe('');
+      }
+      for (const value of ['', '0', 'false', 'off']) {
+        expect(run(shell, 'timeout', 'ready', false, 'Darwin', { BROWSE_PUBLIC_ONLY: value }).output).toStartWith('READY: ');
+      }
+    });
   }
 });

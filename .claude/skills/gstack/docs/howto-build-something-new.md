@@ -1,0 +1,107 @@
+# Build something new: try it, move it, break it, check it, remember it
+
+When you build a new piece of UI with an agent (a share menu, a settings
+dialog, a row in a list), the agent usually makes one guess and ships it. You
+fix it by hand, the animation feels generic, the layout breaks on the first
+long name, and next week a new session makes the same mistakes again.
+
+This page is a five-step loop that fixes each of those. Steps 3 and 4 are plain
+requests; the design steps (`/design-shotgun`,
+`/design-motion`) live in the opt-in `design` pack and
+`/learn` lives in `ops`.
+
+> **Prerequisite:** Add these opt-in skills without replacing saved packs using `~/.claude/skills/gstack/setup --add-include design-shotgun,design-motion,learn` (or set your active pack list with `~/.claude/skills/gstack/setup --pack design,ops`).
+
+| Step | Say this | What you get |
+|---|---|---|
+| 1. Try a few real versions | `/design-shotgun live` | 2 to 4 working versions in your app, one page to flip between them, and a pick you paste back |
+| 2. Decide how it moves | `/design-motion` (product mode) | whether it should animate at all, and if so the code for it |
+| 3. Throw the worst data at it | "Test this with the worst realistic data" | long names, empty lists and huge numbers, and a report of what broke |
+| 4. Check the motion before the PR | "Check the motion code on this branch" | what to change, with the file and line |
+| 5. Remember what you corrected | `/learn taste` | your corrections written into DESIGN.md as rules, after you approve them |
+
+The idea comes from Emil Kowalski's "Build Something New" workflow at
+[aiforui.dev/build-something-new](https://aiforui.dev/build-something-new).
+gstack's versions are written from scratch and fold into skills it already
+has; nothing from that project is copied or run.
+
+## 1. Try a few real versions: `/design-shotgun live`
+
+Pictures can show you how something looks, but not how it feels: you can't
+click a screenshot, tab through it or watch it open. Live mode builds working
+versions in your real app instead.
+
+> /design-shotgun live: should the share menu be a modal or a popover?
+
+gstack builds each version on a throwaway page that only exists while your dev
+server runs, each one different on a named axis (modal vs popover, not just
+blue vs green). You get one URL. Open it, switch versions with the keys 1 to N
+or the arrows, press R to replay the opening, and click the one you want. The
+page gives you a pick line to paste back, and the line starts with a choice ID
+so it can never be confused with an answer to a different question:
+
+> pick:share-menu-7k2m V2
+
+You can add a short note to the pick (for example "use V3's header"), but
+mixing two versions is a new round, not a pick. gstack moves the winner into
+your real code, runs your checks, and only then deletes the throwaway page.
+Plain `/design-shotgun` still makes image mockups when that is what you want.
+
+## 2. Decide how it moves: `/design-motion`
+
+> /design-motion animate the share menu
+
+Inside a codebase, /design-motion first asks whether the thing should move at
+all. Something you open dozens of times a day from the keyboard, like a
+command palette, gets no animation. When motion helps, it picks the cheapest
+way to do it, the properties, where the motion starts (from the button you
+clicked), the curve and duration, what happens when you click again halfway
+through, and what people who turn off motion in their system settings see.
+Then it writes the code and runs the free design linter on what it touched.
+
+## 3. Throw the worst data at it
+
+> Test the member row with the worst realistic data: long names with accents, an
+> email with no place to break, counts of 0 and 1,284,000, an empty list, one
+> item and many. Put the data in through the mocks or fixtures, never a database
+> or a remote API. Check narrow screens, 200% zoom, dark mode and right-to-left
+> text. Report what breaks before you fix it.
+
+Demo data is always polite. This step shows what happens when a real name, count
+or list doesn't fit the design.
+
+## 4. Check the motion before the PR
+
+> Check the motion code on this branch: transitions, keyframes, transforms and
+> hover effects. For each one, say what it does now, what it should do and why,
+> with the file and line. Change nothing yet.
+
+The free design linter (`gstack-design-lint`, [Design lint](design-lint.md))
+also catches several motion mistakes by itself.
+
+## 5. Remember what you corrected: `/learn taste`
+
+> /learn taste
+
+At the end of a session, gstack looks back for the corrections you made:
+things you said ("too much padding"), files you fixed yourself without saying
+anything, the same nudge given twice, changes you reverted or rejected, and
+choices you confirmed on purpose. It skips plain bug fixes and one-off copy
+edits. For each one it proposes a rule general enough to prevent the next
+mistake, with the reason. When it had to guess the reason, it says so and
+asks you.
+
+> taste-7f3a: 1 3
+
+Nothing is written until you answer, and you can approve some rules and not
+others. The approved rules go into DESIGN.md together, each with the date and
+your own words. gstack checks the new DESIGN.md before it replaces the old
+one; if the check fails, no file changes at all. Every gstack design skill
+reads DESIGN.md, so the next session starts with your taste instead of
+guessing. `/learn taste prune` tidies the rules later by merging overlapping
+ones and making vague ones specific.
+
+## Then go round again
+
+Start the next piece of UI at step 1. Each loop leaves DESIGN.md a little
+more yours.

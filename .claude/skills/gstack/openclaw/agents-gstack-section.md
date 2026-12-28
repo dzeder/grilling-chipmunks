@@ -27,12 +27,12 @@ When asked for coding work, pick the dispatch tier:
 → sessions_spawn(runtime: "acp", prompt: "<gstack-lite content>\n\n<task>")
 
 **HEAVY:** needs a specific gstack methodology
-→ sessions_spawn(runtime: "acp", prompt: "Load gstack. Run /qa https://...")
-  Skills: /cso, /review, /qa, /ship, /design-review, /benchmark, /gstack-upgrade
+→ sessions_spawn(runtime: "acp", prompt: "Load gstack. Run /review")
+  Skills: /review, /gstack-ship, /benchmark, /gstack-upgrade
 
 **FULL:** build a complete feature, multi-day scope, needs planning + review
 → sessions_spawn(runtime: "acp", prompt: "<gstack-full content>\n\n<task>")
-  Claude Code runs: /autoplan → implement → /ship → report back
+  Claude Code runs: /autoplan → implement → /gstack-ship → report back
 
 **PLAN:** user wants to plan a Claude Code project, spec out a feature, or design
   something before any code is written
@@ -45,7 +45,7 @@ When asked for coding work, pick the dispatch tier:
 
 - Can it be done in <10 lines of code? → **SIMPLE**
 - Does it touch multiple files but the approach is obvious? → **MEDIUM**
-- Does the user name a specific skill (/cso, /review, /qa)? → **HEAVY**
+- Does the user name a specific skill (/review, /gstack-ship)? → **HEAVY**
 - "Upgrade gstack", "update gstack" → **HEAVY** with `Run /gstack-upgrade`
 - Is it a feature, project, or objective (not a task)? → **FULL**
 - Does the user want to PLAN something without implementing yet? → **PLAN**
