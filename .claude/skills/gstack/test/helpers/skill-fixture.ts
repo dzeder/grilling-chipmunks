@@ -38,33 +38,13 @@ import { SHARED_POINTER_HEADING, readSharedSections, readSkillEffective } from '
 // Keep these verbatim against the H2 headings in the generated SKILL.md files.
 // If gen-skill-docs renames a heading, test/skill-fixture.test.ts fails free.
 
-/** /review E2E (sql-injection, enum-completeness, design-lite): the core
- *  review workflow without the shared preamble, Review Army, or Fix-First. */
+/** /review E2E (sql-injection, enum-completeness): the core
+ *  review workflow without the shared preamble, outside voice, or Fix-First. */
 export const REVIEW_E2E_SECTIONS = [
-  'Step 0: Detect platform and base branch',
-  'Step 1: Check branch',
-  'Step 2: Read the checklist',
-  'Step 2.5: Check for review bot comments',
-  'Step 3: Get the diff',
-  'Step 4: Critical pass (core review)',
-  'Confidence Calibration',
-  'Important Rules',
-];
-
-/** Review Army E2E: core workflow + Scope Drift / Plan Completion Audit
- *  (delivery-audit test) + Step 4.5 specialist dispatch (quality score,
- *  JSON findings schema, MULTI-SPECIALIST consensus, Red Team). */
-export const REVIEW_ARMY_E2E_SECTIONS = [
-  'Step 0: Detect platform and base branch',
-  'Step 1: Check branch',
-  'Step 1.5: Scope Drift Detection',
-  'Step 2: Read the checklist',
-  'Step 2.5: Check for review bot comments',
-  'Step 3: Get the diff',
-  'Step 4: Critical pass (core review)',
-  'Confidence Calibration',
-  'Step 4.5: Review Army — Specialist Dispatch',
-  'Important Rules',
+  'Security and authority boundaries (mandatory)',
+  'Step 1: Find the diff',
+  'Step 3: Review it',
+  'Step 4: Two more readers, for harm that can\'t be undone or when asked',
 ];
 
 /** /retro E2E (retro, retro-base-branch): the repo-scoped retro flow
@@ -87,13 +67,10 @@ export const RETRO_E2E_SECTIONS = [
  *  (.agents/skills/gstack-review/SKILL.md). Same core workflow as
  *  REVIEW_E2E_SECTIONS. */
 export const CODEX_REVIEW_E2E_SECTIONS = [
-  'Step 0: Detect platform and base branch',
-  'Step 1: Check branch',
-  'Step 2: Read the checklist',
-  'Step 3: Get the diff',
-  'Step 4: Critical pass (core review)',
-  'Confidence Calibration',
-  'Important Rules',
+  'Security and authority boundaries (mandatory)',
+  'Step 1: Find the diff',
+  'Step 3: Review it',
+  'Step 4: Two more readers, for harm that can\'t be undone or when asked',
 ];
 
 // ─── Parsing internals ──────────────────────────────────────────────────────
@@ -101,7 +78,7 @@ export const CODEX_REVIEW_E2E_SECTIONS = [
 /** First/last H2 headings of an inline (tier 1) preamble block. extractSkillBody
  *  drops this range; a hoisted tier 2+ preamble is bounded by its pointer instead. */
 const SHARED_PREAMBLE_FIRST = ['Preamble (run first)', 'Preamble (after scope gate)'];
-const SHARED_PREAMBLE_LAST = 'Plan Status Footer';
+const SHARED_PREAMBLE_LAST = ['Plan Status Footer', 'Completion Status & Questions'];
 /** Preamble sections a hoisted SKILL.md keeps inline because they name the skill. */
 const INLINE_PREAMBLE = [...SHARED_PREAMBLE_FIRST, 'Question Tuning', 'Repo Ownership', 'Search Before Building', 'Telemetry (run last)'];
 
@@ -243,6 +220,13 @@ export function extractSkillSections(skillDir: string, sections: string[]): stri
  */
 export function extractSkillBody(skillDir: string): string {
   const { file, frontmatter, bodyLines, sections: all } = loadSkill(skillDir, true);
+  if (/^preamble-tier:\s*0$/m.test(frontmatter)) {
+    const body = bodyLines.join('\n').trimEnd();
+    if (!body.trim()) {
+      throw new Error(`skill-fixture: ${file} has no body content.`);
+    }
+    return [frontmatter, '', body, ''].join('\n');
+  }
   const boundary = (names: string[]): H2Section => {
     const matches = all.filter(section => names.includes(section.heading));
     const label = names.map(name => `"## ${name}"`).join(' or ');
@@ -258,13 +242,15 @@ export function extractSkillBody(skillDir: string): string {
     let end = pointer;
     while (end + 1 < all.length && (shared.has(all[end + 1].heading)
       || INLINE_PREAMBLE.some(name => all[end + 1].heading.startsWith(name)))) end++;
-    if (!all.slice(pointer, end + 1).some(section => section.heading === 'Telemetry (run last)')) {
-      throw new Error(`skill-fixture: no "## Telemetry (run last)" closes the preamble in ${file}.`);
+    if (!all.slice(pointer, end + 1).some(section =>
+      section.heading === 'Telemetry (run last)'
+      || SHARED_PREAMBLE_FIRST.includes(section.heading))) {
+      throw new Error(`skill-fixture: no preamble section closes the hoisted preamble in ${file}.`);
     }
     [first, last] = [all[pointer], all[end]];
   } else {
     first = boundary(SHARED_PREAMBLE_FIRST);
-    last = boundary([SHARED_PREAMBLE_LAST]);
+    last = boundary(SHARED_PREAMBLE_LAST);
   }
   if (first.start >= last.start) {
     throw new Error(`skill-fixture: "## ${last.heading}" precedes the preamble in ${file}.`);
@@ -322,7 +308,7 @@ export function extractDesignResearchContract(skill: string): string {
  * review-mode section, skipping the Section index and STOP pointers whose
  * install paths don't exist in a temp fixture. The fixture seeds no install, so
  * every ~/.claude/skills/gstack/ path (bin/ helpers and lib/ scripts alike)
- * points at this checkout, as review-design-lite does.
+ * points at this checkout, as review-sql-injection does.
  */
 export function extractCodexReviewExcerpt(root: string): string {
   const full = fs.readFileSync(path.join(root, 'codex', 'SKILL.md'), 'utf-8');

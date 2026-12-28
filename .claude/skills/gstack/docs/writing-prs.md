@@ -3,7 +3,7 @@
 People outside a project read its pull requests, its commit log and its release
 notes to decide whether the project is worth using. So everything gstack writes
 there, and everything you write there with gstack, follows the same few rules.
-`/ship` writes it this way for you, and the checks below catch what slips through.
+`/gstack-ship` writes it this way for you, and the checks below catch what slips through.
 
 ## The title
 
@@ -26,27 +26,46 @@ into a collapsed section (a `<details>` fold) when it posts, so you never write
 HTML by hand. Say each thing once. Link long logs and review output instead of
 pasting them.
 
-The last section is **Agent notes**, which `/ship` adds. It holds the lines
-gstack's tools read: issue links, approvals, review counts and the `/ship`
-record. Nothing comes after it except a bot's badge.
+Lines that only tools read, such as an approval, go in a last section called
+**Agent notes**. Nothing comes after it except a bot's badge.
 
 Here is how a body looks on GitHub before anyone clicks:
 
 ```
-/ship's reviewers now end their reply with one count line, and gstack checks it against the findings it read.
+Exports with more than 10,000 rows now finish instead of timing out.
 
-Why: the findings reader misread free-form review prose, so a real problem could be lost.
+Why: the monthly report failed for every large customer.
 
-Nothing to do: replies without the line are read exactly as before.
+Nothing to do: smaller exports work as before.
 
 ▸ What changed
 ▸ Tests
-▸ Agent notes
 ```
 
 To see a body folded without posting it, run
 `gstack-post fold --body-file body.md`. Use its output whenever you post a body
 some other way, such as a web editor or another tool.
+
+<a id="sections-kept-open"></a>
+### Sections another check needs open
+
+Some repositories run their own check on the PR body that looks for a heading,
+such as `## Wall of shame review report`. A folded heading is no longer a
+heading, so that check fails. There are two ways to keep such a section open:
+
+- **In a repository with `.gstack/plain-titles.json`**, list the heading's text,
+  without the `## `, in `unfolded_headings`:
+  `"unfolded_headings": ["Wall of shame review report"]`. `gstack-post` leaves
+  that section, up to the next `## ` heading, open where it is and folds the
+  others, and the three-line rule does not count its lines. It ends the section
+  with a `<!-- gstack-post: end-unfolded -->` line, so a fold inside it stays
+  part of it when the body is updated later. Listed words and the rule that the `/gstack-ship`
+  record sits in Agent notes still apply inside it.
+- **In a repository without that file**, put
+  `<!-- gstack-post: keep-unfolded -->` on the first line under the heading.
+  It shows as nothing on GitHub. In a repository with the file, the marker
+  alone does not count: the check refuses an open heading the file does not
+  list, so the marker can't be used to get past the three-line rule.
 
 ## Words to keep out of the front
 
@@ -112,11 +131,9 @@ version first, details linked. `gstack-post` warns about listed words in a
 comment but never refuses one. A published release carries real notes, one
 plain line per change, never just a link to the CHANGELOG.
 
-## When a check refuses
+## When a check warns
 
-In a repository with `.gstack/plain-titles.json`, `gstack-post` refuses a body
-that breaks these rules (exit 4, `PLAIN_BODY:` lines, nothing posted), and so
-does the **Plain title** CI check for PRs opened on or after the policy's
-`body_since` date. Each line says what to change; see
-[troubleshooting](troubleshooting.md#plain-body-refused). Without the file,
-the same findings are warnings only.
+`gstack-post` prints a `PLAIN_BODY:` line for each rule a body breaks and still
+posts it. In a repository with `.gstack/plain-titles.json`, the **Plain title**
+CI check shows the same findings as warnings and passes. Each line says what to
+change; see [troubleshooting](troubleshooting.md#plain-body-refused).

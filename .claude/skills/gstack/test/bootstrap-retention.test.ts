@@ -345,6 +345,46 @@ describe.skipIf(process.platform !== 'linux')('bootstrap attempt retention bound
     } finally { read.mockRestore(); link.mockRestore(); }
   });
 
+  // Value: protects=retention survives a sibling same-UID process whose Linux kernel do_exit() (PF_EXITING, EACCES on
+  //   /proc/<pid>/fd) takes longer than 20 ms under parallel shard load (Trunk flake 2026-11-30 on quick-bun-default
+  //   run 46514842818); fails_when=exitedDuringCensus gives up after 20 ms while the process is still tearing down;
+  //   why_new=the settled case above transitioned on observation 2 (~1 ms), never past 20 ms; seam=fs.readdirSync and
+  //   fs.readFileSync on /proc/<pid>
+  test('permission denial on /proc/<pid>/fd during slow kernel exit (>20 ms) settles cleanly', async () => {
+    const { temporary, scope } = fixture();
+    const root = project(temporary);
+    const retention = register(root, scope);
+    installed(root);
+    await settled(retention, root);
+    const child = await censusProcess('');
+    const originalRead = fs.readFileSync;
+    const originalDir = fs.readdirSync;
+    let deniedAt = 0;
+    const read = spyOn(fs, 'readFileSync').mockImplementation(((file: any, ...args: any[]) => {
+      const content = (originalRead as any)(file, ...args);
+      if (file !== `/proc/${child.pid}/stat` || !deniedAt) return content;
+      const boundary = content.lastIndexOf(') ') + 2;
+      const fields = content.slice(boundary).split(' ');
+      fields[6] = String(Number(fields[6]) | 4);
+      if (Date.now() - deniedAt >= 60) fields[0] = 'Z';
+      return content.slice(0, boundary) + fields.join(' ');
+    }) as any);
+    const dir = spyOn(fs, 'readdirSync').mockImplementation(((file: any, ...args: any[]) => {
+      if (file === `/proc/${child.pid}/fd`) {
+        if (!deniedAt) deniedAt = Date.now();
+        throw Object.assign(new Error('exit teardown fd denied'), { code: 'EACCES', syscall: 'scandir', path: file });
+      }
+      return (originalDir as any)(file, ...args);
+    }) as any);
+    try {
+      const receipt = retention.retain();
+      expect(deniedAt).toBeGreaterThan(0);
+      expect(receipt.quiescent).toBe(true);
+      expect(receipt.complete).toBe(true);
+      expect(receipt.errors).toEqual([]);
+    } finally { read.mockRestore(); dir.mockRestore(); }
+  });
+
   test('unreadable owned installation is never acknowledged as complete', async () => {
     const { temporary, scope } = fixture();
     const root = project(temporary);
@@ -409,55 +449,6 @@ describe.skipIf(process.platform !== 'linux')('bootstrap attempt retention bound
     }
     expect(new Set(attempts).size).toBe(2);
     expect((await scope.cleanup(Date.now() + 1000)).receipts.map(receipt => receipt.attempt).sort()).toEqual(attempts.sort());
-  });
-
-  test.each(['success', 'assertion failure', 'scope absent success', 'scope absent assertion failure'])('registered qa-bootstrap body: %s preserves installation and work budget', async outcome => {
-    const { temporary, scope } = fixture();
-    const source = fs.readFileSync(path.join(import.meta.dir, 'skill-e2e-qa-workflow.test.ts'), 'utf8');
-    const start = source.indexOf("  testConcurrentIfSelected('qa-bootstrap', async () => {");
-    const end = source.indexOf('  }, JUDGE_MS);', start) + '  }, JUDGE_MS);'.length;
-    expect(start).toBeGreaterThan(0);
-    expect(end).toBeGreaterThan(start);
-    const body = new Bun.Transpiler({ loader: 'ts' }).transformSync(source.slice(start, end));
-    let callback: () => Promise<void>;
-    let actualRoot = '';
-    let retained: ReturnType<typeof registerBootstrapRetention>;
-    const scoped = !outcome.startsWith('scope absent');
-    const succeeds = !outcome.endsWith('assertion failure');
-    let declaredBudget = 0;
-    const runSkillTest = async (options: any) => {
-      actualRoot = options.workingDirectory;
-      expect(path.dirname(actualRoot)).toBe(temporary);
-      expect(path.basename(actualRoot)).toStartWith('skill-e2e-bs-');
-      expect(options.prompt).toContain('Install vitest: bun add -d vitest');
-      expect(options.timeout).toBe(120000);
-      expect(options.maxTurns).toBe(12);
-      expect(options.nativeLifecycle).toBe(scoped ? retained.lifecycle : undefined);
-      installed(actualRoot);
-      if (succeeds) fs.writeFileSync(path.join(actualRoot, 'vitest.config.ts'), 'export default {};');
-      if (scoped) await settled(retained, actualRoot);
-      return { exitReason: 'success' };
-    };
-    const names = ['testConcurrentIfSelected', 'JUDGE_MS', 'fs', 'path', 'os', 'spawnSync', 'registerBootstrapRetention', 'process', 'runId', 'runSkillTest', 'logCost', 'recordE2E', 'evalCollector', 'expect'];
-    new Function(...names, body)(
-      (_id: string, run: () => Promise<void>, budget: number) => { callback = run; declaredBudget = budget; },
-      120000, fs, path, { tmpdir: () => temporary }, spawnSync,
-      (root: string, runId: string, options: { deadline: number }) => {
-        retained = registerBootstrapRetention(root, runId, { ...options, env: scope.env });
-        return retained;
-      },
-      { env: { EVALS_RUN_ID: 'run-1', ...(scoped ? scope.env : {}) } }, 'native-run-1', runSkillTest, () => {}, () => {}, {}, expect,
-    );
-    expect(declaredBudget).toBe(120000);
-    if (succeeds) await callback!();
-    else await expect(callback!()).rejects.toThrow();
-    expect(fs.existsSync(actualRoot)).toBe(false);
-    const receipt = await scope.cleanup(Date.now() + 1000);
-    expect(receipt.complete).toBe(true);
-    expect(receipt.receipts.length).toBe(scoped ? 1 : 0);
-    fs.rmSync(temporary, { recursive: true });
-    if (scoped) expect(fs.existsSync(path.join(retained!.artifact, 'ack.json'))).toBe(true);
-    else expect(retained!).toBeUndefined();
   });
 
   test.each(['missing lock', 'missing graph', 'escaping link', 'copy failure', 'ack failure', 'root replacement', 'expired deadline'])('%s fails qualification without claiming complete evidence', async failure => {

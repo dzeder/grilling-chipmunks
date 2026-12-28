@@ -31,17 +31,18 @@ import { loadPolicyFromHead, matchesAny, type ShipPolicy } from '../../lib/ship-
 import type { BisectPrefixRecord, TrainGateRecord } from '../lib/ship-queue-train-verdict';
 import { CASE_ID, type CasePanel } from '../lib/ship-queue-train-record';
 import { E2E_TIERS, LLM_JUDGE_TOUCHFILES } from '../../test/helpers/touchfiles-data';
-import { panelVerdict } from '../../test/helpers/eval-store';
+import { isFinalizedEvalResultFile, panelVerdict } from '../../test/helpers/eval-store';
+import { readSessionLedger } from '../../test/helpers/session-ledger';
 import { UNRECORDED_SHARD_MS, nonceScope, plannedSerialMs } from '../../scripts/eval-bg';
 import { caseTrialPlan, fileCaseRegistration, shardCaseId, shardFile } from '../../scripts/lib/paid-cases';
 import { buildRunManifest, loadPaidTestDurations, parseRunManifest, recordedShardMs, type PaidRunManifest } from '../../scripts/lib/paid-plan';
-import { loadSliceArtifacts } from '../../scripts/lib/paid-report';
-import type { FlakeRecord } from '../../scripts/lib/paid-rerun';
+import { caseCost, loadSliceArtifacts, MODEL_FREE_CASES } from '../../scripts/lib/paid-report';
+import { type FlakeRecord, plannedCases } from '../../scripts/lib/paid-rerun';
 import { paidSelectionEnv } from '../../scripts/lib/paid-select';
 import { ROOT } from '../../scripts/lib/paid-types';
 
 const SHA = /^[0-9a-f]{40}$/;
-export const JUDGE_FILE = 'test/skill-llm-eval.test.ts';
+const JUDGE_FILE = 'test/skill-llm-eval.test.ts';
 /** T1 caps a train at 6 PRs, so a bisect has at most 7 prefixes (T0..T6). */
 export const MAX_PREFIXES = 7;
 export const MAX_BISECT_CASES = 40;
@@ -50,24 +51,35 @@ export const FULL_GATE_USD = 93.14;
 /** T1's prefix commits: `train T<i>: merge #<pr> at <sha12>` (crew/lib/ship-queue-train.ts buildChain). */
 const PREFIX_SUBJECT = /^train (?:T(\d+): merge #(\d+) at [0-9a-f]{12}|S(\d+): merge #(\d+) at [0-9a-f]{12} v[0-9.]+)$/;
 
-export type Git = (args: string[]) => { ok: boolean; out: string };
-export const gitIn = (cwd: string): Git => (args) => {
-  const r = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 60_000, maxBuffer: 256 * 1024 * 1024 });
-  return r.status === 0 ? { ok: true, out: (r.stdout ?? '').replace(/\n$/, '') } : { ok: false, out: (r.stderr || String(r.error ?? '')).trim() };
+export interface GitOptions { input?: string; raw?: boolean; maxBuffer?: number }
+export type GitResult = { ok: boolean; out: string; buf?: Buffer; enobufs?: boolean };
+export type Git = (args: string[], opts?: GitOptions) => GitResult;
+export const gitIn = (cwd: string): Git => (args, opts) => {
+  if (opts?.raw) {
+    const r = spawnSync('git', args, { cwd, input: opts.input, timeout: 120_000, maxBuffer: opts.maxBuffer ?? 64 * 1024 * 1024 });
+    const err = r.stderr ? r.stderr.toString('utf8').trim() : '';
+    const out = (err || String(r.error ?? '')).trim();
+    const code = (r.error as NodeJS.ErrnoException | undefined)?.code;
+    const enobufs = code === 'ENOBUFS' || /\bENOBUFS\b|SPAWN_OUTPUT_INCOMPLETE/i.test(out);
+    return !r.error && r.status === 0
+      ? { ok: true, out: '', buf: r.stdout }
+      : { ok: false, out, ...(enobufs ? { enobufs: true } : {}) };
+  }
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', input: opts?.input, timeout: 60_000, maxBuffer: opts?.maxBuffer ?? 256 * 1024 * 1024 });
+  const out = (r.stderr || String(r.error ?? '')).trim();
+  const code = (r.error as NodeJS.ErrnoException | undefined)?.code;
+  const enobufs = code === 'ENOBUFS' || /\bENOBUFS\b|SPAWN_OUTPUT_INCOMPLETE/i.test(out);
+  return !r.error && r.status === 0
+    ? { ok: true, out: (r.stdout ?? '').replace(/\n$/, '') }
+    : { ok: false, out, ...(enobufs ? { enobufs: true } : {}) };
 };
 
 export type RunMode = 'screen' | 'train' | 'bisect' | 'dispatch';
 export interface RouteInput {
   nonce: string; refName: string; head: string; expectedSha: string; evalsAll: boolean; trainPolicy: boolean;
   cases: string; prefixShas: string; screenPr: string; screenMergeSha: string; screenPolicy: string;
-  /** The default branch's policy declares a release_gate block (lib/release-gate-policy.ts). */
-  releasePolicy?: boolean;
 }
-/** artifact: the prefix of a release bisect's per-prefix records (a train bisect uses the train block's record_artifact). */
-export interface Route { mode: RunMode; cases: string[]; prefixes: string[]; artifact?: string }
-/** The release gate's bisect runs on its own ref and names its own prefix records (crew/lib/release-gate.ts RELEASE_REF_PREFIX, RELEASE_BISECT_ARTIFACT). */
-export const RELEASE_BISECT_REF = 'release-gate/';
-export const RELEASE_BISECT_ARTIFACT = 'gstack-release-record';
+export interface Route { mode: RunMode; cases: string[]; prefixes: string[] }
 
 const list = (text: string) => text.split(',').map(item => item.trim()).filter(Boolean);
 
@@ -89,12 +101,12 @@ export function routeDispatch(i: RouteInput, deps: { isAncestor(commit: string, 
     if (scope && (scope.purpose !== 'screen' || scope.policy !== i.screenPolicy)) return { error: `nonce ${i.nonce} is not a ${i.screenPolicy} screen nonce` };
     return trainOnly('screen') ?? { mode: 'screen', cases: [], prefixes: [] };
   }
-  if (i.cases || i.prefixShas || scope?.purpose === 'bisect') {
+  // A release gate rerun (backstop nonce) names cases too, and plans like any other dispatch.
+  if ((i.cases && scope?.purpose !== 'backstop') || i.prefixShas || scope?.purpose === 'bisect') {
     const cases = list(i.cases);
     const prefixes = list(i.prefixShas);
     if (scope?.purpose !== 'bisect') return { error: `a bisect needs a bisect nonce (got ${JSON.stringify(i.nonce)})` };
-    const release = i.refName.startsWith(RELEASE_BISECT_REF);
-    if (!release && !i.refName.startsWith('train/')) return { error: `a bisect runs on train/<nonce> (or the release gate's ${RELEASE_BISECT_REF}<id>), not ${i.refName}` };
+    if (!i.refName.startsWith('train/')) return { error: `a bisect runs on train/<nonce>, not ${i.refName}` };
     if (i.expectedSha !== i.head) return { error: `expected_sha ${i.expectedSha.slice(0, 12) || '(empty)'} is not the train head ${i.head.slice(0, 12)} checked out from ${i.refName}` };
     if (!cases.length || cases.length > MAX_BISECT_CASES || new Set(cases).size !== cases.length) return { error: `cases must name 1 to ${MAX_BISECT_CASES} distinct case ids` };
     if (!prefixes.length || prefixes.length > MAX_PREFIXES || new Set(prefixes).size !== prefixes.length) return { error: `prefix_shas must name 1 to ${MAX_PREFIXES} distinct commits` };
@@ -105,7 +117,6 @@ export function routeDispatch(i: RouteInput, deps: { isAncestor(commit: string, 
     const plan = deps.gateCases();
     const unknown = cases.filter(id => !CASE_ID.test(id) || !plan.has(id));
     if (unknown.length) return { error: `case(s) not in the full gate's plan: ${unknown.slice(0, 5).join(', ')}` };
-    if (release) return i.releasePolicy ? { mode: 'bisect', cases, prefixes, artifact: RELEASE_BISECT_ARTIFACT } : { error: "a release bisect needs a release_gate block in the default branch's .gstack/ship-policy.json" };
     return trainOnly('bisect') ?? { mode: 'bisect', cases, prefixes };
   }
   if (scope?.purpose === 'train') {
@@ -115,23 +126,6 @@ export function routeDispatch(i: RouteInput, deps: { isAncestor(commit: string, 
     return trainOnly('train') ?? { mode: 'train', cases: [], prefixes: [] };
   }
   return { mode: 'dispatch', cases: [], prefixes: [] };
-}
-
-/** Every case a plan manifest plans, with its kind: the census a complete gate must execute. */
-export function plannedCases(manifest: PaidRunManifest, rootDir = ROOT): Map<string, string> {
-  const cases = new Map<string, string>();
-  const e2e = manifest.selection?.e2e ?? null;
-  for (const entry of manifest.entries.filter(item => item.status === 'planned')) {
-    const file = shardFile(entry.file);
-    if (entry.trial) { cases.set(shardCaseId(entry.file)!, entry.trial.kind); continue; }
-    if (file === JUDGE_FILE) { for (const id of manifest.selection?.judges ?? Object.keys(LLM_JUDGE_TOUCHFILES)) cases.set(id, 'judge'); continue; }
-    const only = shardCaseId(entry.file);
-    const source = fs.readFileSync(path.join(rootDir, file), 'utf8');
-    for (const id of fileCaseRegistration(file, source).registered) {
-      if (E2E_TIERS[id] === manifest.tier && (only === null || id === only) && (e2e === null || e2e.includes(id)) && !(entry.excludeCases ?? []).includes(id)) cases.set(id, 'rule');
-    }
-  }
-  return cases;
 }
 
 /** The full gate's planned cases on this checkout (what a bisect may name). */
@@ -284,7 +278,56 @@ export function bisectMatrix(plan: BisectPlan): { slices: number[]; timeouts: nu
   return { slices: plan.prefixes.map((_, i) => i + 1), timeouts: [0, ...plan.prefixes.map(() => minutes)], refs: ['', ...plan.prefixes] };
 }
 
-export type CaseRunner = (id: string, kind: string, evalDir: string) => Promise<{ status: string; redClass: string | null }>;
+export type CaseRunner = (id: string, kind: string, evalDir: string) => Promise<{ status: string; redClass: string | null; costUsd?: number | null }>;
+
+/** Sum finite numeric USD entries (rounded to cents); null when empty or any entry is unknown. */
+export function sumKnownCosts(costs: Array<number | null | undefined>): number | null {
+  if (!costs.length) return null;
+  let total = 0;
+  for (const c of costs) {
+    if (typeof c !== 'number' || !Number.isFinite(c)) return null;
+    total += c;
+  }
+  return Math.round(total * 100) / 100;
+}
+
+/** Sum API cost left by a bisect trial under its isolated evalDir (finalized/partial eval JSON + session ledger); null when unknown. */
+export function evalDirCostUsd(evalDir: string, caseId: string): number | null {
+  try {
+    if (!fs.existsSync(evalDir)) return null;
+    const dirs: string[] = [];
+    const walk = (dir: string) => {
+      let hasFiles = false;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.isDirectory()) walk(path.join(dir, entry.name));
+        else if (entry.isFile()) hasFiles = true;
+      }
+      if (hasFiles) dirs.push(dir);
+    };
+    walk(evalDir);
+    let total = 0;
+    let sawKnown = false;
+    let sawUnknown = false;
+    for (const dir of dirs) {
+      const names = fs.readdirSync(dir);
+      const parse = (name: string) => { try { return JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); } catch { return null; } };
+      const finalized = names.filter(name => isFinalizedEvalResultFile(name) && !name.startsWith('e2e-reused-')).map(parse).filter(Boolean);
+      const source = finalized.length ? finalized : names.filter(name => name.startsWith('_partial') && name.endsWith('.json')).map(parse).filter(Boolean);
+      const records = source.flatMap((result: any) => Array.isArray(result?.tests) ? result.tests.filter((t: any) => t && typeof t === 'object') : []);
+      const sessions = readSessionLedger(dir);
+      if (!records.length && !sessions.length) continue;
+      const cost = caseCost(caseId, records, sessions);
+      if (cost.cost_known === false) sawUnknown = true;
+      else sawKnown = true;
+      total += cost.cost_usd;
+    }
+    if (!sawKnown && !sawUnknown) return MODEL_FREE_CASES.has(caseId) ? 0 : null;
+    if (sawUnknown) return null;
+    return Math.round(total * 100) / 100;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Run every red case once on the checked-out prefix; a case that leaves no
@@ -301,29 +344,37 @@ export async function runBisectPrefix(plan: BisectPlan, index: number, o: { root
   const panels: CasePanel[] = [];
   for (const c of plan.cases) {
     const dir = path.join(o.evalDir, c.id.replace(/[^A-Za-z0-9._-]/g, '_'));
-    const run = async (evalDir: string): Promise<{ status: string; redClass: string | null }> => {
-      try { return await runCase(c.id, c.kind, evalDir); }
-      catch (error) { console.error(`[train-gate] ${c.id}: ${error instanceof Error ? error.message : String(error)}`); return { status: 'INCOMPLETE', redClass: 'INCOMPLETE' }; }
+    const run = async (evalDir: string): Promise<{ status: string; redClass: string | null; costUsd?: number | null }> => {
+      try {
+        const res = await runCase(c.id, c.kind, evalDir);
+        return res.costUsd !== undefined ? res : { ...res, costUsd: evalDirCostUsd(evalDir, c.id) };
+      } catch (error) {
+        console.error(`[train-gate] ${c.id}: ${error instanceof Error ? error.message : String(error)}`);
+        return { status: 'INCOMPLETE', redClass: 'INCOMPLETE', costUsd: evalDirCostUsd(evalDir, c.id) };
+      }
     };
     const verdict = await run(dir);
     const rerun = verdict.status === 'FAIL' && verdict.redClass === 'VERDICT' ? await run(`${dir}.rerun`) : null;
     const flaky = rerun?.status === 'PASS';
     const final = flaky ? rerun! : verdict;
-    panels.push({ case: c.id, kind: c.kind, status: final.status, red_class: final.redClass, cost_usd: null,
+    const panelCost = sumKnownCosts(rerun ? [verdict.costUsd, rerun.costUsd] : [verdict.costUsd]);
+    panels.push({ case: c.id, kind: c.kind, status: final.status, red_class: final.redClass, cost_usd: panelCost,
       ...(flaky ? { flaky: { first: `prefix ${sha.slice(0, 12)} slice ${index}`, rerun: `prefix ${sha.slice(0, 12)} slice ${index} rerun` } } : {}) });
-    console.log(`[train-gate] prefix ${sha.slice(0, 12)} (slice ${index}): ${c.id} ${verdict.status}${verdict.redClass ? ` (${verdict.redClass})` : ''}`
+    const costLabel = panelCost === null ? 'unknown' : `$${panelCost.toFixed(2)}`;
+    console.log(`[train-gate] prefix ${sha.slice(0, 12)} (slice ${index}): ${c.id} ${verdict.status}${verdict.redClass ? ` (${verdict.redClass})` : ''} [cost=${costLabel}]`
       + `${rerun ? `; rule-16 rerun ${rerun.status}${rerun.redClass ? ` (${rerun.redClass})` : ''}${flaky ? ': FLAKY, counted as PASS' : ': failed twice, red'}` : ''}`);
   }
-  return { schema: 1, kind: 'train-bisect-prefix', nonce: plan.nonce, prefix_sha: sha, checked_out_sha: o.checkedOut, panels };
+  const cost_usd = sumKnownCosts(panels.map(p => p.cost_usd));
+  return { schema: 1, kind: 'train-bisect-prefix', nonce: plan.nonce, prefix_sha: sha, checked_out_sha: o.checkedOut, cost_usd, panels };
 }
 
 /** One trial of one case exactly as CI runs it: E2E cases through the panel runner, a judge through its file with only it selected. */
-async function runOneTrial(id: string, kind: string, evalDir: string, rootDir: string): Promise<{ status: string; redClass: string | null }> {
+async function runOneTrial(id: string, kind: string, evalDir: string, rootDir: string): Promise<{ status: string; redClass: string | null; costUsd: number | null }> {
   const { runPaidShards } = await import('../../scripts/test-paid-shards');
   if (kind !== 'judge') {
     const { runCaseDiagnosis } = await import('../../scripts/lib/paid-report');
     const v = await runCaseDiagnosis(id, { trials: 1, jobs: 1, rootDir, evalDirBase: evalDir, runShards: runPaidShards });
-    return { status: v.status, redClass: v.redClass };
+    return { status: v.status, redClass: v.redClass, costUsd: evalDirCostUsd(evalDir, id) };
   }
   const env = { ...process.env, EVALS: '1', EVALS_TIER: 'gate', EVALS_PREFLIGHT_OK: '1', EVALS_ALL: '1', ...paidSelectionEnv('full', { e2e: [], judges: [id] }, 'train bisect') };
   const [outcome] = (await runPaidShards([[JUDGE_FILE]], { jobs: 1, rootDir, env, evalDirBase: evalDir })).outcomes;
@@ -331,7 +382,7 @@ async function runOneTrial(id: string, kind: string, evalDir: string, rootDir: s
     ? [{ trial: 1, outcome: outcome.status === 'passed' ? 'passed' as const : 'failed' as const,
       ...(outcome.status === 'passed' ? {} : { failure_class: outcome.status === 'timed-out' ? 'timeout' as const : 'assertion' as const }) }] : [];
   const v = panelVerdict({ case: id, kind: 'judge', panel: { n: 1, k: 1 }, trials, quarantined: caseTrialPlan(id).quarantined });
-  return { status: v.status, redClass: v.redClass };
+  return { status: v.status, redClass: v.redClass, costUsd: evalDirCostUsd(evalDir, id) };
 }
 
 /** The free summary of a PR push under a train policy: how to ask for the screen, then its selection and estimated cost. */
@@ -366,12 +417,12 @@ if (import.meta.main) {
   if (command === 'route') {
     const env = process.env;
     const route = routeDispatch({ nonce: env.NONCE ?? '', refName: env.GITHUB_REF_NAME ?? '', head: git(['rev-parse', 'HEAD']).out, expectedSha: env.EXPECTED_SHA ?? '',
-      evalsAll: env.EVALS_ALL === 'true', trainPolicy: env.TRAIN_POLICY === 'true', releasePolicy: env.RELEASE_POLICY === 'true', cases: env.CASES ?? '', prefixShas: env.PREFIX_SHAS ?? '',
+      evalsAll: env.EVALS_ALL === 'true', trainPolicy: env.TRAIN_POLICY === 'true', cases: env.CASES ?? '', prefixShas: env.PREFIX_SHAS ?? '',
       screenPr: env.SCREEN_PR ?? '', screenMergeSha: env.SCREEN_MERGE_SHA ?? '', screenPolicy: env.SCREEN_POLICY ?? '' },
     { isAncestor: (commit, head) => git(['merge-base', '--is-ancestor', commit, head]).ok, gateCases: () => fullGateCases(process.cwd()) });
     if ('error' in route) fail(`dispatch refused before any paid work: ${route.error}`);
     const ok = route as Route;
-    output([`mode=${ok.mode}`, `cases=${ok.cases.join(',')}`, `prefixes=${ok.prefixes.join(',')}`, ...(ok.artifact ? [`record_artifact=${ok.artifact}`] : [])]);
+    output([`mode=${ok.mode}`, `cases=${ok.cases.join(',')}`, `prefixes=${ok.prefixes.join(',')}`]);
     console.log(`- Run mode: ${ok.mode}${ok.prefixes.length ? ` (${ok.cases.length} case(s) on ${ok.prefixes.length} prefix(es))` : ''}`);
   } else if (command === 'bisect-plan') {
     const [cases, prefixes, nonce, out] = [list(flag('cases') ?? ''), list(flag('prefixes') ?? ''), flag('nonce'), flag('out')];
@@ -390,6 +441,10 @@ if (import.meta.main) {
     const record = await runBisectPrefix(plan, index, { rootDir: process.cwd(), evalDir: path.join(out!, 'eval'), checkedOut: git(['rev-parse', 'HEAD']).out });
     fs.mkdirSync(out!, { recursive: true });
     fs.writeFileSync(path.join(out!, 'bisect-prefix.json'), `${JSON.stringify(record, null, 2)}\n`);
+    const costText = typeof record.cost_usd === 'number' ? `$${record.cost_usd.toFixed(2)}` : 'unknown';
+    const summaryLine = `- Bisect prefix ${record.prefix_sha.slice(0, 12)} (slice ${index}): ${record.panels.length} case(s), API cost=${costText}`;
+    console.log(summaryLine);
+    if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summaryLine}\n`);
   } else if (command === 'train-record') {
     const [reportDir, nonce, head, repo, out] = [rest[0], flag('nonce'), flag('head'), flag('repo'), flag('out')];
     if (!reportDir || !nonce || !head || !SHA.test(head) || !repo || !out) usage();

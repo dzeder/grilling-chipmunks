@@ -36,15 +36,22 @@ describe('Ground Rules preamble section', () => {
     expect(block).toContain('Open every file you hand over and remove placeholders first');
   });
 
-  test('the Capy factory page points at the shared ask-once rule instead of restating it', () => {
-    const item11 = read('capy/skill/gstack/factory.md').split('\n').find(l => l.startsWith('11. '))!;
-    expect(item11).toContain("(every skill's Ground Rules)");
-    expect(item11).not.toContain('check what you can yourself');
+  test('the Capy factory page does not restate the shared ask-once rule', () => {
+    const factory = read('capy/skill/gstack/factory.md');
+    expect(factory).not.toContain('check what you can yourself');
+    expect(factory).not.toContain('Ask once, plainly');
+    expect(factory).toContain('[SKILL.md: Plan, approve, ship]');
   });
 
-  test('renders inline in a tier 1 skill and in the shared preamble tier 2+ skills read', () => {
-    expect(read('browse/SKILL.md')).toContain(block);
-    expect(read('review/sections/preamble.md')).toContain(block);
+  test('renders its lean ground rules inline in tier 1 and in tier 2+ sections/preamble.md, and full prose in references/preamble-full.md', () => {
+    for (const rel of ['browse/SKILL.md', 'review/sections/preamble.md']) {
+      const text = read(rel);
+      expect(text, rel).toContain(GROUND_RULES_HEADING);
+      for (const cmd of ['`env`', 'bare `printenv`', '`set`/`-x`', '`export`/`-p`/`-n`/`$(...)`', '`declare -p`/`-x`', '`typeset -p`', '`git config --list`/`-l`', '`ps aux`/`-ef`/`-o args`', '`docker top ... args`', '`docker inspect` Env', 'git config --get', '[ -n "${NAME:-}" ] && echo set', 'gstack-pr-wait <n> --until green', '~/.claude/skills/gstack/bin/gstack-paths --get GSTACK_STATE_ROOT']) {
+        expect(text, `${rel} missing ${cmd}`).toContain(cmd);
+      }
+    }
+    expect(read('references/preamble-full.md')).toContain(block);
   });
 
   test('is pinned, so no model loadout can drop it', () => {

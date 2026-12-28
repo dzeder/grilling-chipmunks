@@ -1,4 +1,5 @@
 import type { TemplateContext } from '../types';
+import { RECOVERABLE_SPEED_CARD_GUIDANCE, RECOVERABLE_SPEED_CARD_SELF_CHECK } from '../reversibility';
 
 export function generateAskUserFormat(ctx: TemplateContext): string {
   // Q3 (#2719, PR #2729): office-hours asks open-ended diagnostic questions, which have no option set.
@@ -65,9 +66,13 @@ Net: <one-line synthesis of what you're actually trading off>
 
 ${ctx.skillName === 'plan-eng-review'
   ? 'D-numbering: exclude the initial target menu. Start `D1` at the first later brief; increment through preamble, prerequisite, inline /office-hours, preparation, complexity and review. Never reset between stages or on return. This is a model-maintained counter.'
-  : 'D-numbering: first question in a skill invocation is `D1`; increment yourself. This is a model-level instruction, not a runtime counter.'}
+  : ctx.skillName === 'gstack-full-preamble-reference'
+    ? 'D-numbering: first question in a skill invocation is `D1`; increment yourself. This is a model-level instruction, not a runtime counter. For `/plan-eng-review`, D-numbering: exclude the initial target menu. Start `D1` at the first later brief; increment through preamble, prerequisite, inline /office-hours, preparation, complexity and review. Never reset between stages or on return. This is a model-maintained counter.'
+    : 'D-numbering: first question in a skill invocation is `D1`; increment yourself. This is a model-level instruction, not a runtime counter.'}
 
 ELI10 is always present, in plain English, not function names; Recommendation is ALWAYS present. Keep the \`(recommended)\` label; AUTO_DECIDE depends on it.
+
+${RECOVERABLE_SPEED_CARD_GUIDANCE}
 
 Completeness: use \`Completeness: N/10\` only when options differ in coverage. 10 = complete, 7 = happy path, 3 = shortcut. If options differ in kind, write: \`Note: options differ in kind, not coverage — no completeness score.\`
 
@@ -106,13 +111,14 @@ when a question contains CJK.
 
 ### Self-check before emitting
 
-${planReview ? `Before emitting a tool or prose decision brief, verify:
-- [ ] Inspect the whole question and EVERY option's commitments. Could a user accept one remedy and reject another while both choices remain viable? If yes, separate them before emitting.
-- [ ] Resolve unresolved adoption/disposition prerequisites before implementation-policy choices. Hold other approved values fixed and other choices pending across ALL options.
-- [ ] Keep routine mechanics and code/tests/docs establishing the same chosen behavior together; do not demand extra approvals for them. Score completeness within that one decision.
-- [ ] Format above: D<N>, ELI10 + stakes, concrete Recommendation with one (recommended), coverage Completeness or kind-note, ≥2 ✅/≥1 ❌ per option at ≥40 chars (or hard-stop escape), human/CC effort when needed, and Net.
-- [ ] Follow Tool resolution: tool call unless Conductor or documented prose fallback; prose includes the mandatory triad + explicit reply selectors, then STOP. Spawned sessions follow their auto-choice rule.
-- [ ] Write non-ASCII directly, not \\u-escaped. For 5+ options, split/batch into ≤4 without dropping; check dependencies and stop the chain immediately on Hold.` : `Before calling AskUserQuestion, verify:
+${planReview ? `Before emitting a decision brief, verify:
+- [ ] Inspect EVERY option's commitments; separate choices a user could accept/reject independently.
+- [ ] Resolve adoption/disposition prerequisites before policy choices; hold other approved values fixed and other choices pending across ALL options.
+- [ ] Keep routine mechanics and code/tests/docs for the chosen behavior together; score completeness within that one decision.
+- [ ] Format: D<N>, ELI10 + stakes, concrete Recommendation with one (recommended), Completeness or kind-note, ≥2 ✅/≥1 ❌ ≥40 chars (or hard-stop escape), human/CC effort, Net.
+- [ ] No invented scope/data/compliance restrictions without concrete named harm (public exposure, unauthorized external send, secret leak, destructive action, spend, account risk); any narrowing option states result/coverage cost and is never (recommended) without named harm.
+- [ ] ${RECOVERABLE_SPEED_CARD_SELF_CHECK}
+- [ ] Tool resolution: call tool unless Conductor or failure fallback (triad + reply selectors, then STOP; spawned auto-chooses). UTF-8 directly (no \\u-escape); 5+ options split/batch ≤4 without dropping; stop on Hold.` : `Before calling AskUserQuestion, verify:
 - [ ] D<N> header present
 - [ ] ELI10 paragraph present (stakes line too)
 - [ ] Recommendation line present with concrete reason
@@ -121,6 +127,7 @@ ${planReview ? `Before emitting a tool or prose decision brief, verify:
 - [ ] (recommended) label on one option (even for neutral-posture)
 - [ ] Dual-scale effort labels on effort-bearing options (human/CC)
 - [ ] \`Net:\` closes question text
+- [ ] ${RECOVERABLE_SPEED_CARD_SELF_CHECK}
 - [ ] You are calling the tool, not writing prose — unless \`CONDUCTOR_SESSION: true\` (then prose is the DEFAULT, not the tool) OR the documented failure fallback applies (then: the prose fallback's mandatory triad + a "reply with a letter" instruction, then STOP); in \`SESSION_KIND: spawned\` or \`unattended\` (the echoed STATUS line only) you should never reach this checklist — auto-choose the recommended option, no tool call, no prose
 - [ ] Non-ASCII characters (CJK / accents) written directly, NOT \\u-escaped
 - [ ] If you had 5+ options, you split (or batched into ≤4-groups) — did NOT drop any

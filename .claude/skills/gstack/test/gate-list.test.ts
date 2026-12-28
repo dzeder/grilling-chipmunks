@@ -9,8 +9,11 @@ import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { answerGate } from '../lib/autoplan-gate';
+import { RunError, type RunState } from '../lib/autoplan-state';
 import { applyReply, decisionRows, parseReply, recHash, renderGate, validateGateList, type GateList } from '../lib/gate-list';
 import { EXIT, validateFile } from '../lib/headless-artifacts';
+import { gateChoiceId, resolveGateReply } from '../lib/owner-brief-choice';
 
 const ROOT = path.resolve(import.meta.dir, '..');
 const BIN = path.join(ROOT, 'bin', 'gstack-gate');
@@ -106,6 +109,101 @@ describe('reply grammar', () => {
     expect(parseReply('d1a d1b', list, 1).unparsed).toEqual(['d1b (conflicts with d1a)']);
     expect(parseReply('all d1b', list, 1).unparsed).toEqual(['d1b']);
     expect(parseReply('   ', list, 1).error).toBe('GATE_EMPTY');
+  });
+
+  test('dangling except/but replies are rejected across every base alias and leave decision rows untouched', () => {
+    // Value: protects=truncated exception replies never approve recommendations or as-is choices by accident;
+    //   fails_when=any base alias + dangling except/but (with or without trailing punctuation) parses valid or mutates decision rows;
+    //   why_new=prior tests only checked valid `except <tokens>` and non-except trailing noise; seam=parseReply/applyReply/bin/gstack-gate
+    const approvalGate: GateList = {
+      schema_version: 1,
+      run: 'gate-dangling-except',
+      gate_rev: 1,
+      rec_rev: 0,
+      items: [
+        {
+          id: 'uc1',
+          title: 'Scope of the wave',
+          options: [
+            { key: 'a', text: 'keep plan direction', changes_plan: false },
+            { key: 'b', text: 'adopt recommended scope', changes_plan: true },
+          ],
+          recommended: 'b',
+          kind: 'approval',
+          phase: 'ceo',
+        },
+        { id: 'd1', title: 'Delivery shape', options: ab, recommended: 'a', kind: 'auto' },
+        {
+          id: 'p1',
+          title: 'Plan approval',
+          options: [
+            { key: 'a', text: 'approve as-is', changes_plan: false },
+            { key: 'b', text: 'approve with recommended changes' },
+          ],
+          recommended: 'b',
+          kind: 'approval',
+        },
+      ],
+    };
+    const bases = [
+      'rec',
+      'all',
+      'approve all',
+      'accept all',
+      'take all recommendations',
+      'do it',
+      'as-is',
+      'all as-is',
+      'defaults',
+    ];
+    const dangling = bases.flatMap(base => [
+      `${base} except`,
+      `${base} except:`,
+      `${base} except,`,
+      `${base} except; `,
+      `${base} except ""`,
+      `${base} but`,
+      `${base} but:`,
+    ]);
+    const rows = decisionRows(approvalGate);
+    for (const reply of [...dangling, 'REC EXCEPT:', 'do it: except:', 'rec except...', 'do it but...', 'except', 'but']) {
+      const parsed = parseReply(reply, approvalGate, 1);
+      expect(parsed.valid, reply).toBe(false);
+      expect(parsed.error, reply).toBe('GATE_REPLY_UNPARSED');
+      expect(parsed.incomplete, reply).toBe(true);
+      expect(parsed.choices, reply).toEqual([]);
+      expect(parsed.pending, reply).toEqual([]);
+      expect(parsed.unparsed.length, reply).toBeGreaterThan(0);
+      expect(parsed.unparsed.every(t => !t.includes('(')), reply).toBe(true);
+      const after = applyReply(rows, parsed, '2026-12-12T00:00:00Z');
+      expect(after, reply).toEqual(rows);
+      expect(after.every(r => r.status === 'pending' && r.chosen === undefined), reply).toBe(true);
+    }
+
+    // Positive controls: valid overrides after except (with or without :) still apply.
+    for (const reply of ['rec except uc1a', 'rec except: uc1a', 'do it except uc1a', 'all except uc1a']) {
+      const parsed = parseReply(reply, approvalGate, 1);
+      expect(parsed.valid, reply).toBe(true);
+      expect(chosen(parsed), reply).toEqual({ uc1: 'a', d1: 'a', p1: 'b' });
+    }
+    const asIsOverride = parseReply('all as-is except uc1b', approvalGate, 1);
+    expect(asIsOverride.valid).toBe(true);
+    expect(chosen(asIsOverride)).toEqual({ uc1: 'b', d1: 'a', p1: 'a' });
+
+    // CLI contract: dangling except exits nonzero and writes no decisions rows.
+    const file = write('dangling.json', approvalGate);
+    for (const reply of ['rec except', 'rec except:', 'do it except', 'all as-is except:', 'defaults except', 'rec but']) {
+      const p = run(['parse', file, '--reply', reply, '--gate-rev', '1', '--json']);
+      expect(p.code, reply).toBe(EXIT.fail);
+      expect(JSON.parse(p.out), reply).toMatchObject({ valid: false, error: 'GATE_REPLY_UNPARSED', choices: [] });
+      expect(p.err, reply).toContain('(GATE_REPLY_UNPARSED)');
+      const d = run(['decisions', file, '--reply', reply, '--gate-rev', '1']);
+      expect(d.code, reply).toBe(EXIT.fail);
+      expect(d.out, reply).toBe('');
+    }
+    const cliOk = run(['parse', file, '--reply', 'rec except uc1a', '--gate-rev', '1', '--json']);
+    expect(cliOk.code).toBe(EXIT.ok);
+    expect(chosen(JSON.parse(cliOk.out))).toEqual({ uc1: 'a', d1: 'a', p1: 'b' });
   });
 
   test('a reply binds to the gate revision it answers; a stale revision is refused before parsing', () => {
@@ -251,127 +349,192 @@ describe('bin/gstack-gate', () => {
   });
 });
 
-describe('the /autoplan Phase 4 gate as documented (#4181)', () => {
-  // Value: protects=the gate /autoplan tells the agent to write renders, and the documented plan-approval replies parse, through bin/gstack-gate;
-  //   fails_when=the template names a gate item id or reply token outside the gate grammar; why_new=the grammar cases build their own lists; seam=none
-  test('the template\'s plan-approval item renders and each documented reply for it parses to its option', () => {
-    const tmpl = fs.readFileSync(path.join(ROOT, 'autoplan', 'SKILL.md.tmpl'), 'utf8').replace(/\s+/g, ' ');
-    const write_ = /Write `\$_AP\/gate\.json`.*?gstack-gate render/.exec(tmpl)?.[0] ?? '';
-    const item = /and `([^`]+)` \(approval: (a\) .*? e\) \w+)\)/.exec(write_);
-    expect(item).not.toBeNull();
-    const id = item![1]!;
-    const parts = item![2]!.split(/(?:^| )([a-e])\) /).slice(1);
-    const options = parts.flatMap((key, i) => (i % 2 ? [] : [{ key, text: parts[i + 1]! }]));
-    expect(options.map(o => o.key)).toEqual(['a', 'b', 'c', 'd', 'e']);
-    const gate: GateList = { schema_version: 1, run: 'autoplan-4181', gate_rev: 1, items: [
-      { id: 'uc1', title: 'User challenge', options: ab, recommended: 'a', kind: 'approval' },
-      { id: 'd1', title: 'Taste decision', options: ab, recommended: 'a', kind: 'auto' },
-      { id, title: 'Plan approval', options, recommended: 'a', kind: 'approval' },
-    ] };
-    const file = write('gate.json', gate);
-    const parseText = /Parse the reply:.*?SESSION_KIND/.exec(tmpl)?.[0] ?? '';
-    const replies = [...parseText.matchAll(/`([a-z0-9]+)`/g)].map(m => m[1]!).filter(t => t.startsWith(id) && t.length === id.length + 1);
-    expect(replies.map(t => t.slice(-1))).toEqual(['a', 'c', 'd', 'e']);
-
-    const calls = [['render', file], ...replies.map(reply => ['parse', file, '--reply', reply, '--gate-rev', '1', '--json'])];
-    const results = calls.map(args => { const r = run(args); return { args: args.filter(a => a !== file).join(' '), code: r.code, err: r.err, out: r.out }; });
-    expect(results.map(({ args, code, err }) => ({ args, code, err }))).toEqual(results.map(({ args }) => ({ args, code: EXIT.ok, err: '' })));
-    expect(results.slice(1).map(r => chosen(JSON.parse(r.out))[id])).toEqual(['a', 'c', 'd', 'e']);
-  });
-});
-
-describe('the /autoplan Phase 4 reply table agrees with gstack-gate (GST-2139)', () => {
-  // Value: protects=the reply-to-option table /autoplan acts on matches what bin/gstack-gate parse resolves for `all`, `rec` and `p1a`;
-  //   fails_when=`all`/`rec` send the run to approve-as-written while the gate took every recommended plan change, `p1a` approves while a uc item is pending, or an override of an unflagged option approves (answerGate counts it as a plan change); why_new=the #4181 case proves the replies parse, not what the skill does with them; seam=none
-  const tmpl = fs.readFileSync(path.join(ROOT, 'autoplan', 'SKILL.md.tmpl'), 'utf8').replace(/\s+/g, ' ');
-  const ticks = (s: string) => [...s.matchAll(/`([^`]+)`/g)].map(m => m[1]!);
-  const topLevel = (text: string): string[] => {
-    const out: string[] = []; let depth = 0; let code = false; let start = 0;
-    for (let i = 0; i < text.length; i++) {
-      const ch = text[i]!;
-      if (ch === '`') code = !code;
-      else if (!code && ch === '(') depth++;
-      else if (!code && ch === ')') depth--;
-      else if (!code && depth === 0 && (ch === ';' || ch === '.') && text[i + 1] === ' ') { out.push(text.slice(start, i).trim()); start = i + 2; }
-    }
-    return [...out, text.slice(start).trim()].filter(Boolean);
-  };
-  const table = topLevel(/Parse the reply:.*?never guessed\. (.*?) Under `SESSION_KIND/.exec(tmpl)?.[1] ?? '');
-  const handling = Object.fromEntries([...tmpl.matchAll(/- ([A-E]2?): (.*?)(?= - [A-E]2?: |\*\*Starting)/g)].map(m => [m[1]!, m[2]!]));
-  const write_ = /Write `\$_AP\/gate\.json`.*?gstack-gate render/.exec(tmpl)?.[0] ?? '';
-  const p1 = /and `p1` \(approval: (a\) .*? e\) \w+)\)/.exec(write_)?.[1] ?? '';
-  const parts = p1.split(/(?:^| )([a-e])\) /).slice(1);
-  const p1Options = parts.flatMap((key, i) => (i % 2 ? [] : [{ key, text: parts[i + 1]!.replace(/ \(recommended\)$/, '') }]));
-  const p1Recommended = parts.flatMap((key, i) => (i % 2 === 0 && / \(recommended\)$/.test(parts[i + 1]!) ? [key] : []))[0]
-    ?? /recommending `([a-e])`/.exec(tmpl.slice(tmpl.indexOf(p1)))?.[1];
-  const keep = { key: 'a', text: 'keep your direction', changes_plan: false };
-  const change = { key: 'b', text: 'take the reviewers\' change', changes_plan: true };
-  const gate = (): GateList => ({ schema_version: 1, run: 'autoplan-2139', gate_rev: 1, items: [
-    { id: 'uc1', title: 'User challenge both voices raised', options: [keep, change], recommended: 'b', kind: 'approval' },
-    { id: 'd1', title: 'Taste decision', options: [keep, change], recommended: 'b', kind: 'auto' },
-    { id: 'p1', title: 'Plan approval', options: p1Options, recommended: p1Recommended ?? 'a', kind: 'approval' },
-  ] });
-
-  /** The skill's options for a reply: the first table row whose condition the gate's parse meets. */
-  function documented(reply: string, g: GateList, parsed: ReturnType<typeof parseReply>) {
-    const said = reply.toLowerCase().split(/\s+/);
-    const optionOf = (c: { id: string; chosen: string }) => g.items.find(i => i.id === c.id)!.options.find(o => o.key === c.chosen)!;
-    for (const row of table) {
-      const changed = parsed.choices.filter(c => c.id !== 'p1' && (optionOf(c).changes_plan ?? (/unflagged override/.test(row) && c.how === 'override')));
-      const at = row.indexOf(' = ');
-      if (at < 0) continue;
-      const lhs = row.slice(0, at), rhs = row.slice(at + 3), names = ticks(lhs);
-      const hit = /\belse\b/.test(lhs) ? true
-        : names.includes('pending') ? parsed.pending.length > 0
-        : names.includes('changes_plan') ? changed.length > 0
-        : names.some(t => said.includes(t) || (/^[a-z]+<n>$/.test(t) && parsed.choices.some(c => c.how === 'override' && said.includes(c.id + c.chosen) && c.id.startsWith(t.slice(0, -3)))));
-      if (!hit) continue;
-      const perKind = [...rhs.matchAll(/([A-E]2?) on an? `([a-z]+)<n>`/g)];
-      const letters = perKind.length ? perKind.filter(m => changed.some(c => c.id.startsWith(m[2]!) && c.id !== 'p1')).map(m => m[1]!)
-        : /^[A-E](\/[A-E])+$/.test(rhs.trim()) ? [rhs.trim().split('/')[names.findIndex(t => said.includes(t))]!]
-        : [...rhs.replace(/`[^`]*`/g, '').replace(/\([^)]*\)/g, '').matchAll(/(?:^|[\s,])([A-E]2?)(?=$|[\s,.])/g)].map(m => m[1]!);
-      return { row, letters: [...new Set(letters)].sort() };
-    }
-    return { row: '(no row)', letters: [] as string[] };
+describe('end-to-end resolveGateReply and answerGate reject dangling except/but replies', () => {
+  // Value: protects=end-to-end choice-id resolution and answerGate reject truncated except/but replies with zero row mutations;
+  //   fails_when=resolveGateReply + answerGate accepts a dangling except/but (with or without choice ID) or mutates decisions.jsonl/run state;
+  //   why_new=unit parseReply coverage alone does not exercise choice-id stripping or answerGate persistence guards; seam=resolveGateReply/answerGate
+  function makePendingGate(dir: string): { state: RunState; gate: GateList; choiceId: string } {
+    const planFile = path.join(dir, 'plan-active.md');
+    fs.writeFileSync(planFile, '# Fixture plan\n\n## Implementation plan\n\nShip it.\n\n## Review record\n');
+    const gate: GateList = {
+      schema_version: 1,
+      run: 'gate-safety-abcdef-20261212000000',
+      gate_rev: 1,
+      rec_rev: 0,
+      items: [
+        {
+          id: 'uc1',
+          title: 'Scope of the wave',
+          options: [
+            { key: 'a', text: 'keep plan direction', changes_plan: false },
+            { key: 'b', text: 'adopt recommended scope', changes_plan: true },
+          ],
+          recommended: 'b',
+          kind: 'approval',
+          phase: 'ceo',
+        },
+        { id: 'd1', title: 'Delivery shape', options: ab, recommended: 'a', kind: 'auto' },
+        {
+          id: 'p1',
+          title: 'Plan approval',
+          options: [
+            { key: 'a', text: 'approve as-is', changes_plan: false },
+            { key: 'b', text: 'approve with recommended changes' },
+          ],
+          recommended: 'b',
+          kind: 'approval',
+        },
+      ],
+    };
+    const rows = decisionRows(gate);
+    fs.writeFileSync(path.join(dir, 'gate.json'), JSON.stringify(gate, null, 2) + '\n');
+    fs.writeFileSync(path.join(dir, 'decisions.jsonl'), rows.map(r => JSON.stringify(r)).join('\n') + '\n');
+    const state: RunState = {
+      schema_version: 1,
+      revision: 1,
+      run: gate.run,
+      host: 'claude',
+      session_kind: 'interactive',
+      status: 'gate_pending',
+      out: dir,
+      plan_source: planFile,
+      active_plan: planFile,
+      restore: '',
+      scope: { ui: false, ui_matches: 0, dx: false, dx_matches: 0, developer_tool: false, agent_primary: false, sources: { ui: 'flag', dx: 'flag' } },
+      required_phases: ['ceo', 'eng'],
+      phase_order: ['ceo', 'eng'],
+      phases: {},
+      outside_enabled: false,
+      attempt_counter: 0,
+      spend_cap_usd: null,
+      history: [],
+      artifacts: {},
+      gate_rev: 1,
+      created_at: '2026-12-12T00:00:00Z',
+      updated_at: '2026-12-12T00:00:00Z',
+    };
+    fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify(state, null, 2) + '\n');
+    return { state, gate, choiceId: gateChoiceId(gate) };
   }
-  const approves = (letters: string[]) => letters.filter(l => /mark APPROVED/.test(handling[l] ?? ''));
 
-  test('`all` and `rec` apply every recommended plan change, never the plan as first written', () => {
-    expect(Object.keys(handling)).toEqual(['A', 'B', 'B2', 'C', 'D', 'E']);
-    expect(p1Options.map(o => o.key)).toEqual(['a', 'b', 'c', 'd', 'e']);
-    expect(write_).toContain('Every `uc<n>`/`d<n>` option sets `changes_plan`');
-    const g = gate();
-    const file = write('gate.json', g);
-    const seen = ['all', 'rec'].map(reply => {
-      const r = run(['parse', file, '--reply', reply, '--gate-rev', '1', '--json']);
-      const parsed = JSON.parse(r.out) as ReturnType<typeof parseReply>;
-      const doc = documented(reply, g, parsed);
-      return { reply, code: r.code, gate: chosen(parsed), p1: p1Options.find(o => o.key === chosen(parsed).p1)?.text, letters: doc.letters, approves: approves(doc.letters), row: doc.row };
+  test('dangling except/but replies (with and without choice ID) fail closed with zero decision-row mutations while valid overrides apply', () => {
+    const dir = path.join(tmp, 'answer-gate');
+    fs.mkdirSync(dir, { recursive: true });
+    const { state, gate, choiceId } = makePendingGate(dir);
+    const decisionsPath = path.join(dir, 'decisions.jsonl');
+    const runPath = path.join(dir, 'run.json');
+    const beforeDecisions = fs.readFileSync(decisionsPath, 'utf8');
+    const beforeRun = fs.readFileSync(runPath, 'utf8');
+
+    const bareVariants = [
+      'rec except',
+      'rec except:',
+      'do it except',
+      'do it except:',
+      'all except',
+      'approve all except:',
+      'accept all except:',
+      'take all recommendations except:',
+      'as-is except',
+      'all as-is except',
+      'all as-is except:',
+      'defaults except',
+      'defaults except:',
+      'rec but',
+      'do it but:',
+      'all as-is but',
+    ];
+    const allVariants = [
+      ...bareVariants,
+      ...bareVariants.map(v => `${choiceId}: ${v}`),
+      `${choiceId}: do it\nexcept:`,
+      `${choiceId}: do it\nbut`,
+    ];
+
+    for (const raw of allVariants) {
+      const resolved = resolveGateReply(raw, gate, {}, choiceId);
+      expect(resolved.ok, raw).toBe(true);
+      const parsed = parseReply((resolved as { ok: true; reply: string }).reply, gate, gate.gate_rev);
+      expect(parsed.valid, raw).toBe(false);
+      expect(parsed.error, raw).toBe('GATE_REPLY_UNPARSED');
+      expect(parsed.choices, raw).toEqual([]);
+
+      let thrown: unknown;
+      try {
+        answerGate(state, gate.gate_rev, raw, 'human');
+      } catch (e) {
+        thrown = e;
+      }
+      expect(thrown, raw).toBeInstanceOf(RunError);
+      expect((thrown as RunError).code, raw).toBe('GATE_REPLY_UNPARSED');
+      expect((thrown as RunError).exit, raw).toBe(1);
+      expect(fs.readFileSync(decisionsPath, 'utf8'), raw).toBe(beforeDecisions);
+      expect(fs.readFileSync(runPath, 'utf8'), raw).toBe(beforeRun);
+      expect(state.status, raw).toBe('gate_pending');
+    }
+
+    // Relayed agent answer fails closed when --owner-reply is truncated, even if --reply carries valid tokens (as-is / rec / explicit).
+    const truncatedOwnerReplies = [
+      'rec except',
+      'rec except:',
+      'rec except...',
+      'do it except',
+      'do it except:',
+      'all as-is except:',
+      'defaults except',
+      'rec but',
+      'do it but:',
+      `${choiceId}: rec except:`,
+      `${choiceId}: do it except`,
+      `${choiceId}: all as-is except:`,
+      `${choiceId}: do it\nexcept:`,
+      `${choiceId}: do it\nbut`,
+    ];
+    for (const ownerReply of truncatedOwnerReplies) {
+      for (const relayed of ['as-is', 'rec', 'uc1a p1b']) {
+        let agentThrown: unknown;
+        try {
+          answerGate(state, gate.gate_rev, relayed, 'agent:relay', { ownerReply, recHash: recHash(gate) });
+        } catch (e) {
+          agentThrown = e;
+        }
+        expect(agentThrown, `${relayed} / ${ownerReply}`).toBeInstanceOf(RunError);
+        expect((agentThrown as RunError).code, `${relayed} / ${ownerReply}`).toBe('GATE_REPLY_UNPARSED');
+        expect((agentThrown as RunError).exit, `${relayed} / ${ownerReply}`).toBe(1);
+        expect(fs.readFileSync(decisionsPath, 'utf8'), `${relayed} / ${ownerReply}`).toBe(beforeDecisions);
+        expect(fs.readFileSync(runPath, 'utf8'), `${relayed} / ${ownerReply}`).toBe(beforeRun);
+        expect(state.status, `${relayed} / ${ownerReply}`).toBe('gate_pending');
+      }
+    }
+
+    // Positive control: genuine free-form English prose with words after `but` still parses as prose (not incomplete syntax).
+    expect(parseReply('do it, but keep the plan direction on uc1', gate, gate.gate_rev).incomplete).toBeUndefined();
+    expect(parseReply('keep the plan as written', gate, gate.gate_rev).incomplete).toBeUndefined();
+    const proseDir = path.join(tmp, 'answer-gate-prose');
+    fs.mkdirSync(proseDir, { recursive: true });
+    const proseCtx = makePendingGate(proseDir);
+    const proseApplied = answerGate(proseCtx.state, proseCtx.gate.gate_rev, 'rec except uc1a', 'agent:relay', {
+      ownerReply: 'do it, but keep the plan direction on uc1',
+      recHash: recHash(proseCtx.gate),
     });
-    expect(seen.map(({ row: _row, p1, ...rest }) => ({ ...rest, p1_as_written: /as-is|as written/.test(p1 ?? '') })))
-      .toEqual(['all', 'rec'].map(reply => ({ reply, code: EXIT.ok, gate: { uc1: 'b', d1: 'b', p1: 'b' }, letters: ['B', 'B2'], approves: [], p1_as_written: false })));
-  });
+    expect(proseApplied.applied).toBe(true);
+    expect(proseApplied.outcome).toBe('complete');
 
-  test('`p1a` with a user challenge unanswered approves nothing', () => {
-    const g = gate();
-    const file = write('gate.json', g);
-    const r = run(['parse', file, '--reply', 'p1a', '--gate-rev', '1', '--json']);
-    const parsed = JSON.parse(r.out) as ReturnType<typeof parseReply>;
-    const doc = documented('p1a', g, parsed);
-    expect({ code: r.code, pending: parsed.pending, p1: chosen(parsed).p1, approves: approves(doc.letters), row_names_pending: ticks(doc.row.split(' = ')[0]!).includes('pending') })
-      .toEqual({ code: EXIT.ok, pending: ['uc1'], p1: 'a', approves: [], row_names_pending: true });
-  });
+    // Positive controls: valid override replies resolve and apply cleanly (both with and without choice ID).
+    for (const valid of ['rec except uc1a', 'rec except: uc1a', `${choiceId}: rec except uc1a`, `${choiceId}: do it except A2`]) {
+      const resolved = resolveGateReply(valid, gate, {}, choiceId);
+      expect(resolved.ok, valid).toBe(true);
+      const parsed = parseReply((resolved as { ok: true; reply: string }).reply, gate, gate.gate_rev);
+      expect(parsed.valid, valid).toBe(true);
+      expect(chosen(parsed), valid).toEqual({ uc1: 'a', d1: 'a', p1: 'b' });
+    }
 
-  test('an override of an unflagged option changes the plan, as answerGate counts it', () => {
-    const unflagged = [{ key: 'a', text: 'keep your direction' }, { key: 'b', text: 'the alternative' }];
-    const g: GateList = { schema_version: 1, run: 'autoplan-2139', gate_rev: 1, items: [
-      { id: 'd1', title: 'Taste decision', options: unflagged, recommended: 'a', kind: 'auto' },
-      { id: 'p1', title: 'Plan approval', options: p1Options, recommended: 'a', kind: 'approval' },
-    ] };
-    const r = run(['parse', write('gate.json', g), '--reply', 'p1a d1b', '--gate-rev', '1', '--json']);
-    const parsed = JSON.parse(r.out) as ReturnType<typeof parseReply>;
-    const doc = documented('p1a d1b', g, parsed);
-    expect({ code: r.code, d1: parsed.choices.find(c => c.id === 'd1'), letters: doc.letters, approves: approves(doc.letters) })
-      .toEqual({ code: EXIT.ok, d1: { id: 'd1', chosen: 'b', kind: 'auto', how: 'override' }, letters: ['B'], approves: [] });
+    const applied = answerGate(state, gate.gate_rev, `${choiceId}: rec except uc1a`, 'human');
+    expect(applied.applied).toBe(true);
+    expect(applied.outcome).toBe('complete');
+    const finalRows = fs.readFileSync(decisionsPath, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    expect(finalRows.find(r => r.label === 'UC1')).toMatchObject({ status: 'overridden', chosen: 'a' });
+    expect(finalRows.find(r => r.label === 'D1')).toMatchObject({ status: 'approved', chosen: 'a' });
+    expect(finalRows.find(r => r.label === 'P1')).toMatchObject({ status: 'approved', chosen: 'b' });
   });
 });

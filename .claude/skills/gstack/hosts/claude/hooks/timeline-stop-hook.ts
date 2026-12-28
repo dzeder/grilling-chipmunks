@@ -1,4 +1,4 @@
-#!/usr/bin/env -S bun --no-env-file --config=/dev/null
+#!/usr/bin/env -S bun --no-env-file --config=/dev/null --tsconfig-override=/dev/null
 /**
  * Stop hook: close dangling "started" timeline entries (#2553).
  *
@@ -346,6 +346,12 @@ function repairTimeline(slug: string, deadline: number): void {
   }
 }
 
-main()
-  .catch((err) => logHookError(`unexpected: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`))
-  .finally(() => process.exit(0));
+if (import.meta.main) {
+  try {
+    await main();
+  } catch (err) {
+    logHookError(`unexpected: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
+  } finally {
+    process.exit(0);
+  }
+}

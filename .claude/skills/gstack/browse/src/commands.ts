@@ -43,10 +43,10 @@ export const META_COMMANDS = new Set([
   'state',
   'frame',
   'ux-audit',
-  'domain-skill',
   'skill',
   'cdp',
   'memory',
+  'run-code',
 ]);
 
 export const ALL_COMMANDS = new Set([...READ_COMMANDS, ...WRITE_COMMANDS, ...META_COMMANDS]);
@@ -62,7 +62,149 @@ export const PAGE_CONTENT_COMMANDS = new Set([
   // primary read path, so unwrapped snapshot output is the biggest ingress
   // for indirect prompt injection. Envelope it like every other read.
   'snapshot',
+  // Page titles, request URLs/summaries, cookies, storage values, and inspect
+  // output are attacker-controlled page metadata; wrap and filter them like
+  // other reads. Keep `tab-each` and `memory` out of this set: server.ts wraps
+  // them root-only (tab-each always, so post-fan-out filters cannot 403 after
+  // mutating subcommands; memory in text mode, so `--json` stays parseable),
+  // and keep `url`, `status`, `js`, and `eval` out because scripts and tests
+  // parse their raw stdout directly (session-tabs tests compare `url`,
+  // open-gstack-browser and pair-agent read `status`, and lib/aside-render.ts
+  // and /make-pdf parse `js` and `eval`).
+  'tabs', 'network', 'cookies', 'storage', 'inspect',
 ]);
+
+/**
+ * Whether an invocation returns untrusted third-party page content that must
+ * pass through untrusted-content markers and scoped-token content filters.
+ * Mutation subcommands of read commands (e.g. `network --clear`, `storage set`)
+ * return trusted daemon acknowledgments; running a post-execution block filter
+ * on them would return 403 after state already changed and skip audit logging.
+ */
+export function isPageContentInvocation(command: string, args: string[] = []): boolean {
+  if (!PAGE_CONTENT_COMMANDS.has(command)) return false;
+  if (command === 'network') {
+    return !args.includes('--clear') && args[0] !== '--capture' && args[0] !== '--export';
+  }
+  if (command === 'storage') {
+    return !(args[0] === 'set' && Boolean(args[1]));
+  }
+  if (command === 'console' || command === 'dialog') {
+    return !args.includes('--clear');
+  }
+  return true;
+}
+
+const IDEMPOTENT_NO_ARG_COMMANDS = new Set([
+  'links', 'forms', 'accessibility', 'cookies', 'perf',
+  'tabs', 'status', 'url', 'ux-audit', 'help',
+]);
+const IDEMPOTENT_CONSOLE_FLAGS = new Set(['--errors', '--all-tabs']);
+const IDEMPOTENT_NETWORK_FLAGS = new Set(['--all-tabs', '--bodies']);
+const IDEMPOTENT_DIALOG_FLAGS = new Set(['--all-tabs']);
+const IDEMPOTENT_MEMORY_FLAGS = new Set(['--json']);
+const IDEMPOTENT_MEDIA_FLAGS = new Set(['--images', '--videos', '--audio']);
+const IDEMPOTENT_DATA_FLAGS = new Set(['--jsonld', '--og', '--meta', '--twitter']);
+const IDEMPOTENT_INSPECT_FLAGS = new Set(['--all', '--history']);
+const IDEMPOTENT_SNAPSHOT_BOOL_FLAGS = new Set([
+  '-i', '--interactive',
+  '-c', '--compact',
+  '-C', '--cursor-interactive',
+]);
+const IDEMPOTENT_SNAPSHOT_VALUE_FLAGS = new Set([
+  '-d', '--depth',
+  '-s', '--selector',
+]);
+
+/**
+ * Strict allowlist of command + flag combinations that are provably read-only
+ * and safe to replay automatically after an uncertain transport failure
+ * (e.g., ECONNRESET or unclassified fetch failure where the server may already
+ * have executed the request).
+ *
+ * Anything not explicitly allowlisted returns false — including all write
+ * verbs, js, eval, chain, tab-each, cdp, diff, snapshot -D/-a/-o/-H,
+ * storage set, --clear, network --capture/--export, and any unknown flags.
+ */
+export function isIdempotentRetry(command: string, args: string[] = []): boolean {
+  const cmd = canonicalizeCommand(command);
+  const cleanArgs: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--tab-id' || arg === '--session') {
+      if (i + 1 >= args.length) return false;
+      i++;
+      continue;
+    }
+    cleanArgs.push(arg);
+  }
+
+  if (IDEMPOTENT_NO_ARG_COMMANDS.has(cmd)) {
+    return cleanArgs.length === 0;
+  }
+
+  switch (cmd) {
+    case 'text':
+    case 'html':
+      return cleanArgs.length <= 1 && (cleanArgs.length === 0 || !cleanArgs[0].startsWith('--'));
+    case 'attrs':
+      return cleanArgs.length === 1 && !cleanArgs[0].startsWith('--');
+    case 'css':
+    case 'is':
+      return cleanArgs.length === 2 && !cleanArgs[0].startsWith('--') && !cleanArgs[1].startsWith('--');
+    case 'storage':
+      return cleanArgs.length === 0;
+    case 'console':
+      return cleanArgs.every(a => IDEMPOTENT_CONSOLE_FLAGS.has(a));
+    case 'network':
+      return cleanArgs.every(a => IDEMPOTENT_NETWORK_FLAGS.has(a));
+    case 'dialog':
+      return cleanArgs.every(a => IDEMPOTENT_DIALOG_FLAGS.has(a));
+    case 'memory':
+      return cleanArgs.every(a => IDEMPOTENT_MEMORY_FLAGS.has(a));
+    case 'data':
+      return cleanArgs.every(a => IDEMPOTENT_DATA_FLAGS.has(a));
+    case 'media': {
+      let positional = 0;
+      for (const a of cleanArgs) {
+        if (a.startsWith('--')) {
+          if (!IDEMPOTENT_MEDIA_FLAGS.has(a)) return false;
+        } else {
+          positional++;
+          if (positional > 1) return false;
+        }
+      }
+      return true;
+    }
+    case 'inspect': {
+      let positional = 0;
+      for (const a of cleanArgs) {
+        if (a.startsWith('-')) {
+          if (!IDEMPOTENT_INSPECT_FLAGS.has(a)) return false;
+        } else {
+          positional++;
+          if (positional > 1) return false;
+        }
+      }
+      return true;
+    }
+    case 'snapshot': {
+      for (let i = 0; i < cleanArgs.length; i++) {
+        const a = cleanArgs[i];
+        if (IDEMPOTENT_SNAPSHOT_BOOL_FLAGS.has(a)) continue;
+        if (IDEMPOTENT_SNAPSHOT_VALUE_FLAGS.has(a)) {
+          if (i + 1 >= cleanArgs.length) return false;
+          i++;
+          continue;
+        }
+        return false;
+      }
+      return true;
+    }
+    default:
+      return false;
+  }
+}
 
 /**
  * Subset of PAGE_CONTENT_COMMANDS whose output is derived from the
@@ -83,9 +225,9 @@ export const DOM_CONTENT_COMMANDS = new Set([
 /** Wrap output from untrusted-content commands with trust boundary markers */
 export function wrapUntrustedContent(result: string, url: string): string {
   // Sanitize URL: remove newlines to prevent marker injection via history.pushState
-  const safeUrl = url.replace(/[\n\r]/g, '').slice(0, 200);
-  // Escape marker strings in content to prevent boundary escape attacks
-  const safeResult = result.replace(/--- (BEGIN|END) UNTRUSTED EXTERNAL CONTENT/g, '--- $1 UNTRUSTED EXTERNAL C\u200BONTENT');
+  const safeUrl = url.replace(/[\n\r\u2028\u2029]/g, '').slice(0, 200);
+  // Escape marker strings in content, in any case and spacing, to prevent boundary escape attacks
+  const safeResult = result.replace(/((?:BEGIN|END)\s+UNTRUSTED\s+EXTERNAL\s+C)(ONTENT)/gi, '$1\u200B$2');
   return `--- BEGIN UNTRUSTED EXTERNAL CONTENT (source: ${safeUrl}) ---\n${safeResult}\n--- END UNTRUSTED EXTERNAL CONTENT ---`;
 }
 
@@ -186,12 +328,12 @@ export const COMMAND_DESCRIPTIONS: Record<string, { category: string; descriptio
   'prettyscreenshot': { category: 'Visual', description: 'Clean screenshot with optional cleanup, scroll positioning, and element hiding', usage: 'prettyscreenshot [--scroll-to sel|text] [--cleanup] [--hide sel...] [--width px] [path]' },
   // UX Audit
   'ux-audit': { category: 'Inspection', description: 'Extract page structure for UX behavioral analysis — site ID, nav, headings, text blocks, interactive elements. Returns JSON for agent interpretation.', usage: 'ux-audit' },
-  // Domain skills (per-site notes the agent writes for itself)
-  'domain-skill': { category: 'Meta', description: 'Per-site notes the agent writes for itself. Host is derived from the active tab. Lifecycle: `save` adds a quarantined note → after N=3 successful uses without the prompt-injection classifier flagging it, the note auto-promotes to "active" → `promote-to-global` lifts it to the global tier (machine-wide, all projects). The classifier flag is set automatically by the L4 prompt-injection scan; agents do not set it manually. Use `list` / `show` to inspect, `edit` to revise, `rollback` to demote, `rm` to tombstone.', usage: 'domain-skill save|list|show|edit|promote-to-global|rollback|rm <host?>' },
   // Browser-skills (hand-written or generated Playwright scripts the runtime spawns)
-  'skill':        { category: 'Meta', description: 'Run a browser-skill: deterministic Playwright script that drives the daemon over loopback HTTP. 3-tier lookup (project > global > bundled). Spawned scripts get a per-spawn scoped token (read+write only) — never the daemon root token.', usage: 'skill list|show|run|test|rm <name?> [--arg k=v]... [--timeout=Ns]' },
+  'skill':        { category: 'Meta', description: 'Run a browser-skill: deterministic Playwright script that drives the daemon over loopback HTTP. 3-tier lookup (project > global > bundled). A skill that came with the project runs only after the user allowed its exact files (`skill allow <name>` shows them and the command). Spawned scripts get a per-spawn scoped token (read+write only) — never the daemon root token.', usage: 'skill list|show|run|test|allow|rm <name?> [--arg k=v]... [--timeout=Ns]' },
   // CDP escape hatch (deny-default; see browse/src/cdp-allowlist.ts)
   'cdp':          { category: 'Inspection', description: 'Raw Chrome DevTools Protocol method dispatch. Deny-default: only methods enumerated in `browse/src/cdp-allowlist.ts` (CDP_ALLOWLIST const) are reachable; any other method 403s. Each allowlist entry declares scope (tab vs browser) and output (trusted vs untrusted) — untrusted methods (data-exfil-shaped, e.g. Network.getResponseBody) get UNTRUSTED-envelope wrapped output. To discover allowed methods: read `browse/src/cdp-allowlist.ts`. Example: `$B cdp Page.getLayoutMetrics`.', usage: 'cdp <Domain.method> [json-params]' },
+  // Sandboxed local headless Playwright script over single-tab scoped CDP
+  'run-code':     { category: 'Meta', description: 'Run a short Playwright script (`async (page, { saveArtifact, snapshot, sleep, settle }) => { ... }` or top-level body) in an isolated local worker against the authorized headless tab over single-tab scoped CDP. Local root headless sessions only (denied over tunnel, paired/skill tokens, headed profiles, and Windows). Use `-` for stdin or `--file <path>`; persist screenshots/downloads with `--out <dir>` and `saveArtifact`; structured output with `--json`.', usage: 'run-code [--timeout <ms>] [--out <dir>] [--json] [--file <path> | - | <js>]' },
 };
 
 // Load-time validation: descriptions must cover exactly the command sets
@@ -275,6 +417,10 @@ export function buildUnknownCommandError(
   aliasMap: Record<string, string> = COMMAND_ALIASES,
   newInVersion: Record<string, string> = NEW_IN_VERSION,
 ): string {
+  if (command === 'domain-skill') {
+    return "'domain-skill' was removed: gstack never read the saved notes back. Save what you learn about a site with gstack-learnings-log.";
+  }
+
   let msg = `Unknown command: '${command}'.`;
 
   // Suggestion via Levenshtein, gated on input length to avoid noisy short-input matches.

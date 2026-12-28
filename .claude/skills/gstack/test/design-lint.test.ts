@@ -19,7 +19,6 @@ import { browserAvailable } from './helpers/browser-available';
 import { RULES } from '../lib/design-lint/rules/ids';
 import { BUZZWORDS, COPY_IDS } from '../lib/design-lint/rules/copy';
 import { catalogEntry, DESIGN_SLOP_CATALOG, detectorSlopEntries, judgmentTellEntries, renderCatalog, selectCatalog } from '../lib/design-catalog';
-import { autoFixEntries, checklistSlopEntries } from '../scripts/resolvers/design-checklist';
 import { FAMILIES } from '../lib/design-lint/rules';
 import { findWaivers, reasonIsBoilerplate, resolveWaivers, applyWaivers, suspectedRules } from '../lib/design-lint/waivers';
 
@@ -43,9 +42,9 @@ function tmpPage(html: string, name = 'index.html'): string {
   return file;
 }
 
-/** A temporary tree: each key is a relative path (parent directories are created), each value the file's text. */
+/** A temporary tree: each key is a relative path (parent directories are created), each value the file's text. Its root is the real path, as the lint walks real paths. */
 function tmpTree(files: Record<string, string>): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'design-lint-tree-'));
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'design-lint-tree-')));
   tmpDirs.push(dir);
   for (const [rel, text] of Object.entries(files)) {
     fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
@@ -272,7 +271,7 @@ describe('design-lint: the copy tier', () => {
 <script>window.addEventListener('scroll', () => {}); alert('hi'); showAlert(1);</script></body></html>`;
 
   const CLEAN = `<!doctype html><html lang="en"><head><title>Ledgerline: close the books in 2 days</title>
-<meta name="description" content="Close faster."><meta property="og:image" content="/og.png"><link rel="icon" href="/favicon.svg">
+<meta name="description" content="Close faster."><meta property="og:image" content="https://ledgerline.example/og.png"><link rel="icon" href="/favicon.svg">
 <style>.hero{min-height:100vh;min-height:100dvh;transition: transform .4s var(--ease-out)} .w{width:100%}</style></head>
 <body><a href="#main">Skip to content</a><a href="#pricing">Pricing</a><nav><a href="/" aria-current="page">Home</a><a href="/pricing">Pricing</a></nav>
 <main id="main"><h1>Close the books in 2 days, not 9</h1><p>Teams at Halvorsen Freight cut month-end by 47.2%. Save 20% yearly. 100% open source. 30-day refund.</p><img src="x.png" alt=""></main>
@@ -310,10 +309,8 @@ describe('design-lint: the copy tier', () => {
     expect(all.filter((f) => f.rule === 'layout-transition').map((f) => f.source)).toEqual(['static']);
   });
 
-  test('a finished page is clean: CSS 100%, in-page anchors, a showAlert helper and inlined Pretext are not flagged', () => {
+  test('a finished page is clean: CSS 100%, in-page anchors and a showAlert helper are not flagged', () => {
     expect(copy(CLEAN)).toEqual([]);
-    const pretext = fs.readFileSync(path.join(ROOT, 'design-html', 'vendor', 'pretext.js'), 'utf-8');
-    expect(copy(CLEAN.replace('</body>', `<script type="module">${pretext}</script></body>`))).toEqual([]);
   });
 
   test('every copy-tier id is a lint rule; each but the shell check is a grep-detectable catalog entry whose fix the lint prints', () => {
@@ -331,7 +328,7 @@ describe('design-lint: the copy tier', () => {
   test('checker-only catalog entries are lint rules that no rendered list carries; catalog entries with a fix still render', () => {
     const checkerOnly = DESIGN_SLOP_CATALOG.filter((e) => e.checkerOnly);
     expect(checkerOnly.length).toBeGreaterThan(0);
-    const rendered = new Set([selectCatalog({}), detectorSlopEntries(), judgmentTellEntries(), checklistSlopEntries(), autoFixEntries()].flat().map((e) => e.id));
+    const rendered = new Set([selectCatalog({}), detectorSlopEntries(), judgmentTellEntries()].flat().map((e) => e.id));
     const prose = renderCatalog({ kind: 'slop' });
     for (const e of checkerOnly) {
       expect(RULES[e.id], e.id).toBeDefined();
@@ -341,20 +338,15 @@ describe('design-lint: the copy tier', () => {
     for (const id of ['marketing-buzzword', 'layout-transition']) expect(rendered.has(id), id).toBe(true);
   });
 
-  test('BUZZWORDS covers every word the catalog heuristic and the craft section name, and matches stems, not look-alikes', () => {
+  test('BUZZWORDS covers every word the catalog heuristic names, and matches stems, not look-alikes', () => {
     const heuristic = catalogEntry('marketing-buzzword')?.heuristic ?? '';
     const words = heuristic.replace(/^.*?for /, '').replace(/\.$/, '').split(/,\s*/);
     expect(words.length).toBeGreaterThan(5);
     for (const word of words) expect(BUZZWORDS).toContain(word);
-    const section = fs.readFileSync(path.join(ROOT, 'design-html', 'sections', 'craft.md.tmpl'), 'utf-8');
-    const buzz = section.match(/No buzzwords: ([^\n]+)\.\n/)?.[1].replace(/"/g, '').split(/,\s*/) ?? [];
-    expect(buzz.length).toBeGreaterThan(10);
-    for (const word of buzz) expect(BUZZWORDS).toContain(word);
+    for (const word of ['elevate', 'seamless', 'effortless', 'supercharge', 'streamline', 'revolutionize', 'unlock', 'empower', 'unleash', 'next-gen', 'game-changer', 'delve', 'tapestry', 'in the world of']) expect(BUZZWORDS).toContain(word);
     expect(copy('<p>Unlocking seamless, next gen workflows that elevate teams</p>').map((f) => f.evidence)).toEqual(['a marketing buzzword: "Unlocking", "seamless", "next gen", "elevate"']);
     expect(copy('<p>Take the elevator to the elevation map; streamers sold here</p>')).toEqual([]);
-    const names = section.match(/No placeholder people or brands \(([^)]+)\)/)?.[1].split(/,\s*/) ?? [];
-    expect(names.length).toBe(5);
-    for (const name of names) expect(ids(`<p>${name}</p>`)).toEqual([/Doe/.test(name) ? 'placeholder-name' : 'placeholder-brand']);
+    for (const name of ['John Doe', 'Jane Doe', 'Acme', 'Nexus', 'SmartFlow']) expect(ids(`<p>${name}</p>`)).toEqual([/Doe/.test(name) ? 'placeholder-name' : 'placeholder-brand']);
   });
 
   test('the skip link is judged by position and target; aria-current is required only for route navigation', () => {

@@ -127,11 +127,18 @@ function defaultSpawn(argv: string[], env: NodeJS.ProcessEnv, cwd: string): Prom
   return new Promise((resolve, reject) => {
     let tail = '';
     const keep = (chunk: Buffer) => { tail = (tail + chunk.toString('utf-8')).slice(-OUTPUT_TAIL); };
-    const child = spawnChild(argv[0]!, argv.slice(1), { stdio: ['inherit', 'pipe', 'pipe'], env, cwd });
-    const forward = (s: NodeJS.Signals) => { cancelled ??= s; child.kill(s); };
+    let child: ReturnType<typeof spawnChild> | undefined;
+    const forward = (s: NodeJS.Signals) => { cancelled ??= s; child?.kill(s); };
     const release = () => { process.off('SIGINT', forward); process.off('SIGTERM', forward); };
     process.on('SIGINT', forward);
     process.on('SIGTERM', forward);
+    if (cancelled) {
+      release();
+      resolve({ exit: 128, output: '', signal: cancelled });
+      return;
+    }
+    child = spawnChild(argv[0]!, argv.slice(1), { stdio: ['inherit', 'pipe', 'pipe'], env, cwd });
+    if (cancelled) child.kill(cancelled as NodeJS.Signals);
     child.stdout!.on('data', (c: Buffer) => { process.stdout.write(c); keep(c); });
     child.stderr!.on('data', (c: Buffer) => { process.stderr.write(c); keep(c); });
     child.on('error', e => { release(); reject(new JunitError('FLAKY_COMMAND_NOT_STARTED', `could not start ${argv[0]}: ${e.message}`)); });
@@ -217,7 +224,7 @@ export function safeText(s: string): string {
 }
 
 /** Escape a value for a GitHub workflow command, so a test title cannot end the command or start another. */
-export const workflowEscape = (s: string) => s.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+export { workflowEscape } from './workflow-command';
 
 /** Failure text leaves this process only through the redaction engine; when it cannot scan, nothing leaves. */
 export function safeExcerpt(lines: string[]): string[] {

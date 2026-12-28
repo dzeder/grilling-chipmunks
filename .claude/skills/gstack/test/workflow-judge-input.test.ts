@@ -48,8 +48,9 @@ describe('skill file bundle', () => {
     expect(entry.content).toContain('Do not build features, acceptance suites or benchmarks unless explicitly authorized');
     expect(entry.content).toContain('## Scope gate');
     expect(entry.content).toContain('## Section self-check');
-    expect(entry.content).toContain('## EXIT PLAN MODE GATE (BLOCKING)');
-    expect(entry.content.trimEnd()).toMatch(/After success telemetry and cache dispatch, call ExitPlanMode[^\n]*\.$/);
+    const reviewSection = input.files.find(file => file.path === 'plan-eng-review/sections/review-sections.md')!;
+    expect(reviewSection.content).toContain('## EXIT PLAN MODE GATE (BLOCKING)');
+    expect(reviewSection.content.trimEnd()).toMatch(/After success telemetry and cache dispatch, call ExitPlanMode[^\n]*\.$/);
   });
 
   test('preserves the exact entrypoint excerpt and each complete section in sorted named files', () => {
@@ -196,41 +197,6 @@ describe('skill file bundle', () => {
     expect(() => readWorkflowJudgeInput({ root, skillPath: 'example/SKILL.md', startMarker: '## Begin', endMarker: '## Earlier' })).toThrow(/End marker not found/);
   });
 
-  test('generated ship includes base-branch initialization and every lazy section once', () => {
-    const skillPath = 'ship/SKILL.md';
-    const source = readFileSync(join(ROOT, skillPath), 'utf8');
-    // Retain both the opening contract and initialization, regardless of their
-    // ordering in the authored workflow.
-    const startMarker = '# Ship:';
-    const endMarker = '## Important Rules';
-    const input = readWorkflowJudgeInput({ root: ROOT, skillPath, startMarker, endMarker });
-    const entrypoint = input.files.find(file => file.kind === 'entrypoint');
-    expect(entrypoint?.content).toBe(source.slice(source.indexOf(startMarker), source.indexOf(endMarker, source.indexOf(startMarker))));
-    expect(entrypoint?.content).toContain('git remote get-url origin');
-    expect(entrypoint?.content).toContain('STOP blocks advancement until the stated repair/resume route clears; without one, end this attempt');
-    const flow = entrypoint!.content.replace(/\s+/g, ' ');
-    expect(flow).toContain('Every new invocation repeats Steps 1–16, including both reviews and the docs audit');
-    expect(flow).toContain('children return evidence, not permission to proceed');
-    expect(flow).toContain('Follow the saved work list');
-    expect(flow).not.toContain('| At step | Outcome |');
-    expect(flow).toContain('`gstack-wtree` prints a Git tree hash');
-    expect(flow).toContain('Offline output without that fallback, failure, malformed output or an empty version is unusable');
-    expect(entrypoint?.content).toContain('Answer each AskUserQuestion before continuing');
-    expect(entrypoint?.content).toContain('Routine authorization never waives those gates or their required user decisions');
-    expect(entrypoint?.content).toContain('## Step 0: Detect platform and base branch');
-    expect(entrypoint?.content).toContain('gh pr view --json baseRefName');
-    expect(entrypoint?.content).toContain('Print the detected base branch name.');
-    expect(occurrences(input.text, startMarker)).toBe(1);
-    const sections = input.files.filter(file => file.kind === 'section');
-    expect(sections.map(file => file.path)).toEqual(sectionPaths('ship'));
-    for (const file of sections) {
-      const source = readFileSync(join(ROOT, file.path), 'utf8');
-      expect(file.content).toBe(source);
-      expect(occurrences(input.text, source)).toBe(1);
-      expect(file.startLine).toBe(1);
-    }
-  });
-
   test('generated engineering review includes the scope choices and readiness probe its steps reference', () => {
     const skillPath = 'plan-eng-review/SKILL.md';
     expect(ENG_REVIEW_EXCERPT.skillPath).toBe(skillPath);
@@ -240,9 +206,9 @@ describe('skill file bundle', () => {
     expect(entrypoint.content).toContain('B) A plan or design doc');
     expect(entrypoint.content).toContain('## Scope gate');
     expect(entrypoint.content.indexOf('## Scope gate')).toBeLessThan(entrypoint.content.indexOf('### Step 0: Scope Challenge'));
-    expect(entrypoint.content).toContain('## Web research runs in Aside');
+    expect(input.text).toContain('## Web research runs in Aside');
     // E7: the readiness probe prints the resolved Aside path (READY: $_A).
-    expect(entrypoint.content).toContain('echo "READY: $_A');
+    expect(input.text).toContain('echo "READY: $_A');
     expect(input.text.indexOf('echo "READY: $_A')).toBeLessThan(input.text.indexOf('- **Search check:**'));
     expect(entrypoint.content).not.toContain('- **Search check:**');
     expect(occurrences(input.text, '- **Search check:**')).toBe(1);

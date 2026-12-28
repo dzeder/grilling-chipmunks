@@ -1,4 +1,4 @@
-#!/usr/bin/env -S bun --no-env-file --config=/dev/null
+#!/usr/bin/env -S bun --no-env-file --config=/dev/null --tsconfig-override=/dev/null
 /**
  * memorable-user-prompt-hook — gstack-mediated bridge from Claude Code's
  * UserPromptSubmit event to the third-party `memorable` CLI (memorable.sh).
@@ -577,7 +577,11 @@ if (import.meta.main) {
       process.exit(0);
     });
   }
-  main()
-    .catch((err) => logHookError(`unexpected: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`))
-    .finally(() => { process.exitCode = 0; });
+  try {
+    await main();
+  } catch (err) {
+    logHookError(`unexpected: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
+  } finally {
+    process.exitCode = 0;
+  }
 }

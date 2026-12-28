@@ -12,6 +12,7 @@ import { generatePickerCode } from './cookie-picker-routes';
 import { formatCookieImportResult, parseCookieImportArgs, runCookieImport, validateCookieTarget } from './cookie-import-operation';
 import { validateCookieAuthOptions, validateCookieStorageSupport } from './cookie-auth-verification';
 import { validateNavigationUrl } from './url-validation';
+import { downloadChecked, followRedirects } from './checked-redirects';
 import { validateOutputPath, validateReadPath } from './path-security';
 import { guardScreenshotPath } from './screenshot-size-guard';
 import * as fs from 'fs';
@@ -23,6 +24,8 @@ import { modifyStyle, undoModification, resetModifications, getModificationHisto
 import { withCdpSession } from './cdp-bridge';
 import { handleDeviceCommand, reassertDevice, refuseWhileDevice } from './device-emulation';
 import { TOUCH_COMMANDS, handleTouchCommand } from './touch-commands';
+import { settleAfterAction } from './action-settle';
+import { markErrorReachedPage } from './error-diagnostics';
 
 /**
  * Aggressive page cleanup selectors and heuristics.
@@ -354,17 +357,20 @@ export async function handleWriteCommand(
 
       const resolved = await session.resolveRef(selector);
       try {
-        if ('locator' in resolved) {
-          await resolved.locator.click({ timeout: 5000 });
-        } else {
-          await target.locator(resolved.selector).click({ timeout: 5000 });
-        }
+        await settleAfterAction(page, async () => {
+          if ('locator' in resolved) {
+            await resolved.locator.click({ timeout: 5000 });
+          } else {
+            await target.locator(resolved.selector).click({ timeout: 5000 });
+          }
+        });
       } catch (err: any) {
         // Enhanced error guidance: clicking <option> elements always fails (not visible / timeout)
+        const optionCheckTimeoutMs = 500;
         const isOption = 'locator' in resolved
-          ? await resolved.locator.evaluate(el => el.tagName === 'OPTION').catch(() => false)
+          ? await resolved.locator.evaluate(el => el.tagName === 'OPTION', undefined, { timeout: optionCheckTimeoutMs }).catch(() => false)
           : await target.locator(resolved.selector).evaluate(
-              el => el.tagName === 'OPTION'
+              el => el.tagName === 'OPTION', undefined, { timeout: optionCheckTimeoutMs },
             ).catch(() => false);
         if (isOption) {
           throw new Error(
@@ -373,8 +379,6 @@ export async function handleWriteCommand(
         }
         throw err;
       }
-      // Wait for network to settle (catches XHR/fetch triggered by clicks)
-      await page.waitForLoadState('networkidle', { timeout: 2000 }).catch(() => {});
       return `Clicked ${selector} → now at ${page.url()}`;
     }
 
@@ -384,15 +388,19 @@ export async function handleWriteCommand(
       if (!selector || !value) throw new Error('Usage: browse fill <selector> <value>');
       const resolved = await session.resolveRef(selector);
       const locator = 'locator' in resolved ? resolved.locator : target.locator(resolved.selector);
-      await locator.fill(value, { timeout: 5000 });
-      // Playwright's fill() only dispatches an `input` event. Frameworks that
-      // validate on `change` (AngularJS ng-change, debounced strength/match
-      // checks — e.g. cPanel's Jupiter theme) never see the update, so a value
-      // that's correct in the DOM can still fail the framework's own
-      // validation. Dispatch `change` too so those listeners fire.
-      await locator.dispatchEvent('change');
-      // Wait for network to settle (form validation XHRs)
-      await page.waitForLoadState('networkidle', { timeout: 2000 }).catch(() => {});
+      await settleAfterAction(page, async () => {
+        await locator.fill(value, { timeout: 5000 });
+        // Playwright's fill() only dispatches an `input` event. Frameworks that
+        // validate on `change` (AngularJS ng-change, debounced strength/match
+        // checks — e.g. cPanel's Jupiter theme) never see the update, so a value
+        // that's correct in the DOM can still fail the framework's own
+        // validation. Dispatch `change` too so those listeners fire.
+        try {
+          await locator.dispatchEvent('change');
+        } catch (changeErr) {
+          throw markErrorReachedPage(changeErr);
+        }
+      });
       return `Filled ${selector}`;
     }
 
@@ -401,13 +409,13 @@ export async function handleWriteCommand(
       const value = valueParts.join(' ');
       if (!selector || !value) throw new Error('Usage: browse select <selector> <value>');
       const resolved = await session.resolveRef(selector);
-      if ('locator' in resolved) {
-        await resolved.locator.selectOption(value, { timeout: 5000 });
-      } else {
-        await target.locator(resolved.selector).selectOption(value, { timeout: 5000 });
-      }
-      // Wait for network to settle (dropdown-triggered requests)
-      await page.waitForLoadState('networkidle', { timeout: 2000 }).catch(() => {});
+      await settleAfterAction(page, async () => {
+        if ('locator' in resolved) {
+          await resolved.locator.selectOption(value, { timeout: 5000 });
+        } else {
+          await target.locator(resolved.selector).selectOption(value, { timeout: 5000 });
+        }
+      });
       return `Selected "${value}" in ${selector}`;
     }
 
@@ -415,11 +423,13 @@ export async function handleWriteCommand(
       const selector = args[0];
       if (!selector) throw new Error('Usage: browse hover <selector>');
       const resolved = await session.resolveRef(selector);
-      if ('locator' in resolved) {
-        await resolved.locator.hover({ timeout: 5000 });
-      } else {
-        await target.locator(resolved.selector).hover({ timeout: 5000 });
-      }
+      await settleAfterAction(page, async () => {
+        if ('locator' in resolved) {
+          await resolved.locator.hover({ timeout: 5000 });
+        } else {
+          await target.locator(resolved.selector).hover({ timeout: 5000 });
+        }
+      });
       return `Hovered ${selector}`;
     }
 
@@ -441,10 +451,10 @@ export async function handleWriteCommand(
       if (selector) {
         const resolved = await session.resolveRef(selector);
         const locator = 'locator' in resolved ? resolved.locator : target.locator(resolved.selector);
-        await locator.pressSequentially(text, { timeout: 5000 });
+        await settleAfterAction(page, () => locator.pressSequentially(text, { timeout: 5000 }));
         return `Typed ${text.length} characters into ${selector}`;
       }
-      await page.keyboard.type(text);
+      await settleAfterAction(page, () => page.keyboard.type(text));
       const first = rest[0];
       const selectorLike = /^([#.][A-Za-z_-]|\[[^\]]+\]$|[A-Za-z][\w-]*[#.[][A-Za-z_-])/.test(first) || rest.includes('>');
       return selectorLike
@@ -455,7 +465,7 @@ export async function handleWriteCommand(
     case 'press': {
       const key = args[0];
       if (!key) throw new Error('Usage: browse press <key> (e.g., Enter, Tab, Escape)');
-      await page.keyboard.press(key);
+      await settleAfterAction(page, () => page.keyboard.press(key));
       return `Pressed ${key}`;
     }
 
@@ -717,7 +727,7 @@ export async function handleWriteCommand(
       };
       if (options.domains || options.all) {
         if (options.domains) {
-          const targetUrl = validateCookieTarget(target);
+          const targetUrl = validateCookieTarget(target, options.domains[0]);
           if (!options.domains.every(domain => cookieDomainMatches(targetUrl.hostname, '.' + domain))) {
             throw new CookieImportError('The requested cookie domain does not match the current page. Navigate to the target site first.', 'target_mismatch');
           }
@@ -1214,14 +1224,16 @@ export async function handleWriteCommand(
         // Content-Disposition headers, or anti-bot CDN chains where
         // page.request.fetch() can't follow the auth/redirect chain.
         await validateNavigationUrl(url);
-        const downloadPromise = page.waitForEvent('download', { timeout: 60000 });
-        // Use goto with 'commit' wait — the page may redirect to trigger
-        // the download, so 'domcontentloaded' may never fire.
-        page.goto(url, { waitUntil: 'commit', timeout: 30000 }).catch(() => {
-          // Navigation may "fail" because the response is a download,
-          // not a page. The download event handles it.
+        const download = await downloadChecked(bm, page, () => {
+          const downloadPromise = page.waitForEvent('download', { timeout: 60000 });
+          // Use goto with 'commit' wait — the page may redirect to trigger
+          // the download, so 'domcontentloaded' may never fire.
+          page.goto(url, { waitUntil: 'commit', timeout: 30000 }).catch(() => {
+            // Navigation may "fail" because the response is a download,
+            // not a page. The download event handles it.
+          });
+          return downloadPromise;
         });
-        const download = await downloadPromise;
         const failure = await download.failure();
         if (failure) {
           throw new Error(`Download failed: ${failure}`);
@@ -1273,13 +1285,14 @@ export async function handleWriteCommand(
         // returned to the caller (base64) or written to disk where
         // GET /file serves it back.
         await validateNavigationUrl(url);
-        const response = await page.request.fetch(url, { timeout: 30000 });
-        const status = response.status();
-        if (status >= 400) {
-          throw new Error(`Download failed: HTTP ${status} ${response.statusText()}`);
+        const startedAt = Date.now();
+        const response = await page.request.fetch(url, { timeout: 30000, maxRedirects: 0 });
+        const file = await followRedirects(bm, page, response, startedAt);
+        if (file.status >= 400) {
+          throw new Error(`Download failed: HTTP ${file.status} ${file.statusText}`);
         }
-        contentType = response.headers()['content-type'] || 'application/octet-stream';
-        buffer = Buffer.from(await response.body());
+        contentType = file.contentType;
+        buffer = file.body;
         if (buffer.length > 200 * 1024 * 1024) {
           throw new Error('File too large (>200MB).');
         }
@@ -1379,14 +1392,16 @@ export async function handleWriteCommand(
           // must not reach cloud metadata, ULA ranges, or the rest of
           // the blocklist. See url-validation.ts for the full list.
           await validateNavigationUrl(url);
-          const response = await page.request.fetch(url, { timeout: 30000 });
-          if (response.status() >= 400) throw new Error(`HTTP ${response.status()}`);
-          const ct = response.headers()['content-type'] || 'application/octet-stream';
+          const startedAt = Date.now();
+          const response = await page.request.fetch(url, { timeout: 30000, maxRedirects: 0 });
+          const file = await followRedirects(bm, page, response, startedAt);
+          if (file.status >= 400) throw new Error(`HTTP ${file.status}`);
+          const ct = file.contentType;
           const ext = mimeToExt(ct.split(';')[0].trim());
           const filename = `${type}-${String(i + 1).padStart(3, '0')}${ext}`;
           const filePath = path.join(dir, filename);
           validateOutputPath(filePath);
-          const body = Buffer.from(await response.body());
+          const body = file.body;
           try {
             fs.writeFileSync(filePath, body);
           } catch (writeErr: any) {

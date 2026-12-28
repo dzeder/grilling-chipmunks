@@ -1,4 +1,4 @@
-#!/usr/bin/env -S bun --no-env-file --config=/dev/null
+#!/usr/bin/env -S bun --no-env-file --config=/dev/null --tsconfig-override=/dev/null
 // compare-pr-version — CI gate helper. Validates the PR's branch VERSION
 // against the queue of other open PRs' claimed versions. Exits 0 (pass)
 // or 1 (confirmed collision).
@@ -45,7 +45,7 @@ if (process.env.BASE_REF && process.env.HEAD_SHA) {
       console.log(`✓ ${tag} keeps its merge base's VERSION and package.json version, as the base's ship policy (bump never) requires.`);
       process.exit(0);
     }
-    const entry = train.entry === "fragment" ? `its entry is ${train.fragments} CHANGELOG fragment(s)` : train.entry === "none-bot" ? "it is a bot PR with no entry (the merge step writes one from its title)" : "the CHANGELOG change is confined to [Unreleased]";
+    const entry = train.entry === "fragment" ? `its entry is ${train.fragments} CHANGELOG fragment(s)` : train.entry === "none-bot" ? "it is a bot PR with no entry (the merge step writes one from its title)" : train.entry === "tests-only" ? "it changes only tests, so it needs no entry" : "the CHANGELOG change is confined to [Unreleased]";
     console.log(`✓ ${tag} is unstamped under the base's ship policy: VERSION and package.json match its merge base, any changed release output is what the release tool generates at the merge base's VERSION, and ${entry}. The merge step stamps it.`);
     process.exit(0);
   }
@@ -138,7 +138,7 @@ if (pBase && cmp(pPR, pBase) <= 0) {
 const collision = claimed.find((c) => c.version.trim() === prVersion);
 if (collision) {
   console.log(`::error::VERSION collision: ${tag} claims v${prVersion} but #${collision.pr} (${collision.branch}) already claims the same slot.`);
-  console.log(`::error::Rerun /ship to pick a different slot, or coordinate with #${collision.pr} on landing order.`);
+  console.log(`::error::Rerun /gstack-ship to pick a different slot, or coordinate with #${collision.pr} on landing order.`);
   process.exit(1);
 }
 

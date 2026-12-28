@@ -7,7 +7,7 @@
  * localhost fixture page, and check that the agent actually drove Aside the way
  * the {{ASIDE_SETUP}} contract (scripts/resolvers/aside.ts) says to: `aside repl`
  * scripts that print labelled evidence and the GSTACK_STEP_OK sentinel, and
- * artifacts copied out of the printed ASIDE_DIR. "Actually drove" means the
+ * artifacts saved through bin/gstack-aside-repl (#4784). "Actually drove" means the
  * sentinel appeared on its own line in a BASH tool_result — the skill doc the
  * agent Reads also contains the token, so Read results are excluded and the
  * tokens are line-anchored (Read output is line-numbered; the cookbook wraps
@@ -150,7 +150,7 @@ const filesIn = (dir: string): string[] => (fs.existsSync(dir) ? fs.readdirSync(
 /** Common preface: the fixture server is up, Aside is up, drive it through the skill's own cookbook. */
 const preface = (skillMd: string) => `Aside is installed and running on this machine; its BROWSER SETUP probe will print READY.
 Read ${skillMd} and follow its BROWSER SETUP and cookbook exactly. Skip the preamble bash block, lake intro, telemetry, and contributor-mode sections — go straight to the workflow.
-Drive the browser ONLY with 'aside repl' scripts, each ending with console.log("GSTACK_STEP_OK"); copy any screenshot out of the printed ASIDE_DIR in bash.
+Drive the browser ONLY with 'aside repl' scripts, each ending with console.log("GSTACK_STEP_OK"); run any script that saves a screenshot through gstack-aside-repl --out <dir> with saveArtifact, as the skill says.
 Do not use AskUserQuestion. The target is a local test server that is already running — do not start servers or discover ports.
 `;
 
@@ -187,8 +187,7 @@ Your final message must quote the page title verbatim.`,
     timeout: CAPTURE_MS,
     prompt: (dir, url) => `${preface('browse/SKILL.md')}
 Drive this flow in ONE script, shaped like the cookbook's "Drive a flow" recipe:
-open ${url}/forms.html, take a baseline interactive snapshot, fill #name with "Aside QA", select "user" in #role, click #profile-btn, wait for #result to be visible, then print the DIFF_START/DIFF_END block, the URL= line and the CONSOLE_ERRORS= line, save a screenshot named "flow-result.jpg", print ASIDE_DIR=, close the tab, print the sentinel.
-Then, in bash, mkdir -p ${dir}/screenshots and copy flow-result.jpg from the printed ASIDE_DIR into ${dir}/screenshots/.
+open ${url}/forms.html, take a baseline interactive snapshot, fill #name with "Aside QA", select "user" in #role, click #profile-btn, wait for #result to be visible, then print the DIFF_START/DIFF_END block, the URL= line and the CONSOLE_ERRORS= line, save a screenshot named "flow-result.jpg" with saveArtifact, close the tab, print the sentinel. Run that script through gstack-aside-repl --out ${dir}/screenshots.
 Your final message must include the DIFF and CONSOLE_ERRORS lines verbatim.`,
     check: (dir, result) => {
       expect(result.exitReason).toBe('success');
@@ -198,26 +197,6 @@ Your final message must include the DIFF and CONSOLE_ERRORS lines verbatim.`,
       const shots = filesIn(path.join(dir, 'screenshots')).filter((f) => /\.(jpe?g|png)$/i.test(f));
       expect(shots.length).toBeGreaterThan(0);
       expect(fs.statSync(path.join(dir, 'screenshots', shots[0])).size).toBeGreaterThan(0);
-    },
-  },
-  {
-    key: 'aside-qa-quick',
-    skills: ['qa'],
-    maxTurns: 40,
-    timeout: CAPTURE_LONG_MS,
-    prompt: (dir, url) => `${preface('qa/SKILL.md')}
-qa is a carved skill: when SKILL.md tells you to Read ~/.claude/skills/gstack/qa/sections/<file>, read qa/sections/<file> in this working directory instead (same content, local copy).
-Also skip the clean-working-tree check and the test-framework bootstrap — this directory has no source code and nothing to fix, so run a report-only pass.
-Run a Quick-tier QA test on ${url}/basic.html.
-Output dir: ${dir}/qa-reports — write the report to ${dir}/qa-reports/qa-report.md (it must include the Health Score line) and copy every screenshot into ${dir}/qa-reports/screenshots/.`,
-    check: (dir, result) => {
-      // Thorough QA may run out of turns; the artifacts are the contract.
-      expect(['success', 'error_max_turns']).toContain(result.exitReason);
-      expectDroveAside(result);
-      const report = path.join(dir, 'qa-reports', 'qa-report.md');
-      expect(fs.existsSync(report)).toBe(true);
-      expect(fs.readFileSync(report, 'utf-8')).toMatch(/health score/i);
-      expect(filesIn(path.join(dir, 'qa-reports', 'screenshots')).length).toBeGreaterThan(0);
     },
   },
   {
@@ -258,7 +237,7 @@ The working directory is ${dir}; write the report to ${dir}/.gstack/canary-repor
   },
 ];
 
-// --- Suite: one describe so the sessions run concurrently (one shard wall for five captures) ---
+// --- Suite: one describe so the sessions run concurrently (one shard wall for four captures) ---
 
 let server: ReturnType<typeof startTestServer>;
 
@@ -271,7 +250,6 @@ describeAside(SUITE, CASES.map((c) => c.key), () => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), `skill-e2e-${c.key}-`));
       try {
         for (const s of c.skills) copySkill(s, dir);
-        if (c.skills.includes('qa')) fs.mkdirSync(path.join(dir, 'qa-reports', 'screenshots'), { recursive: true });
         const result = await runSkillTest({
           prompt: c.prompt(dir, server.url),
           workingDirectory: dir,

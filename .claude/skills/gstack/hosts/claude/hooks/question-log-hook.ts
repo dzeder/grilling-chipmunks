@@ -1,4 +1,4 @@
-#!/usr/bin/env -S bun --no-env-file --config=/dev/null
+#!/usr/bin/env -S bun --no-env-file --config=/dev/null --tsconfig-override=/dev/null
 /**
  * PostToolUse hook for AskUserQuestion (Claude Code, plan-tune cathedral T5).
  *
@@ -336,8 +336,10 @@ async function main(): Promise<void> {
 }
 
 if (import.meta.main) {
-  main().catch((e) => {
+  try {
+    await main();
+  } catch (e) {
     logHookError(`main crash: ${(e as Error).message}`);
     process.exit(0);
-  });
+  }
 }

@@ -7,11 +7,8 @@
 //
 //   lib/design-catalog.ts
 //     ├─ scripts/resolvers/constants.ts          AI_SLOP_BLACKLIST: the 11 legacy lines, verbatim, in order
-//     ├─ scripts/resolvers/design.ts             DESIGN_METHODOLOGY cat 9, DESIGN_HARD_RULES, DESIGN_DETECTOR
-//     │                                          (handoffs), OVERUSED_FONTS, DESIGN_SLOP_BULLETS, and the
-//     │                                          design-html anti-slop line (catalogEntries)
-//     ├─ scripts/resolvers/design-checklist.ts   review/design-checklist.md (generated)
-//     ├─ bin/gstack-design-detect.ts             normalizes engine findings by impeccableId
+//     ├─ scripts/resolvers/design.ts             DESIGN_HARD_RULES, OVERUSED_FONTS and
+//     │                                          DESIGN_SLOP_BULLETS
 //     ├─ lib/design-lint/rules/ids.ts            copy-tier ids but empty-mount-node print the catalog's `fix` (test-enforced)
 //     └─ design/src/brief.ts                     MOCKUP_NEVER_NAMES in the image-generation prompt
 //
@@ -20,7 +17,7 @@
 // prose brackets an id only in that case, so a reader never meets a bracketed
 // id the detector cannot emit. Everything else is a gstack-only tell that the
 // LLM pass judges (or, for an entry with a `fix`, the design lint's copy tier reports). The four lists this file replaced (constants.ts, the
-// consultation proposal section, design-html's blacklist, and the review
+// consultation proposal section, an old /design-html blacklist, and the old review
 // checklist) had drifted apart; they now render from here.
 
 export type SlopCategory =
@@ -51,7 +48,7 @@ export interface DesignSlopEntry {
   confidence: Confidence;
   /** review-lite bucket */
   tier: ReviewTier;
-  /** design-review triage */
+  /** how much it hurts the page */
   impact: Impact;
   /** grep hint rendered in design-checklist.md category 1 */
   heuristic?: string;
@@ -227,6 +224,55 @@ export const DESIGN_SLOP_CATALOG: DesignSlopEntry[] = [
     prose: 'A fake terminal cursor blinking in marketing copy. Theater, not interface.',
     category: 'motion', kind: 'slop', detect: ['engine'], confidence: 'MEDIUM', tier: 'ask', impact: 'polish',
     handoff: 'animate', source: 'impeccable',
+  },
+  {
+    id: 'ease-in-ui', name: 'Ease-in on UI motion',
+    prose: 'Ease-in on a menu, button or dialog: it starts slow, so the moment the user is watching lags. Ease-out (a strong curve) to enter and exit, ease-in-out to move on screen.',
+    category: 'motion', kind: 'slop', detect: ['grep'], confidence: 'HIGH', tier: 'ask', impact: 'polish',
+    heuristic: 'Grep transition and animation values on interactive selectors for the `ease-in` keyword (not `ease-in-out`).',
+    handoff: 'animate', source: 'gstack',
+  },
+  {
+    id: 'scale-zero-entrance', name: 'Entrance from scale(0)',
+    prose: 'An element that grows out of nothing. Enter from about 95% size with opacity 0; only lines and bars grow from zero.',
+    category: 'motion', kind: 'slop', detect: ['grep'], confidence: 'HIGH', tier: 'ask', impact: 'polish',
+    heuristic: 'Grep keyframe `from`/`0%` steps and closed or entering states for `scale(0)` or `scale: 0`.',
+    handoff: 'animate', source: 'gstack',
+  },
+  {
+    id: 'popover-center-origin', name: 'Popover scaling from its center',
+    prose: 'A popover, menu, dropdown or tooltip that scales from its own center instead of the control that opened it. Set transform-origin at the trigger; modals stay centered.',
+    category: 'motion', kind: 'slop', detect: ['grep', 'llm'], confidence: 'MEDIUM', tier: 'ask', impact: 'polish',
+    heuristic: 'Grep popover, menu, dropdown and tooltip rules that animate scale for a missing or `center` transform-origin.',
+    handoff: 'animate', source: 'gstack',
+  },
+  {
+    id: 'keyframes-rapid-trigger', name: 'Keyframes on a rapidly fired element',
+    prose: 'Keyframe animations on toasts, toggles or anything a user can fire twice in a second: a second trigger restarts from zero. Use transitions (or a spring) so motion retargets from where it is.',
+    category: 'motion', kind: 'slop', detect: ['grep'], confidence: 'MEDIUM', tier: 'ask', impact: 'polish',
+    heuristic: 'Grep `animation` declarations on toast, toggle, switch, checkbox and counter selectors.',
+    handoff: 'animate', source: 'gstack',
+  },
+  {
+    id: 'ungated-hover-motion', name: 'Hover motion without a hover gate',
+    prose: 'Hover rules that move an element outside `@media (hover: hover) and (pointer: fine)`: a tap on a touch screen fires them and they stick.',
+    category: 'motion', kind: 'slop', detect: ['grep'], confidence: 'MEDIUM', tier: 'ask', impact: 'polish',
+    heuristic: 'Grep `:hover` rules that set transform, translate, scale or rotate and sit under no hover or pointer media query.',
+    handoff: 'animate', source: 'gstack',
+  },
+  {
+    id: 'motion-on-high-frequency', name: 'Motion on a high-frequency action',
+    prose: 'An open or close animation on something used many times a day or opened from the keyboard (a command palette, a shortcut menu, list navigation). Make it instant.',
+    category: 'motion', kind: 'slop', detect: ['grep', 'llm'], confidence: 'LOW', tier: 'ask', impact: 'polish',
+    heuristic: 'Grep command-palette, shortcut and keydown-opened components for enter or exit animations.',
+    handoff: 'animate', source: 'gstack',
+  },
+  {
+    id: 'slow-ui-duration', name: 'Slow control motion',
+    prose: 'A button, menu, tab or tooltip transition longer than 300ms. Controls answer in 150 to 250ms; dialogs, drawers, sheets and toasts may take longer.',
+    category: 'motion', kind: 'slop', detect: ['grep'], confidence: 'MEDIUM', tier: 'ask', impact: 'polish',
+    heuristic: 'Grep transition and animation durations above 300ms on button, menu, dropdown, tab, tooltip and :hover selectors.',
+    handoff: 'animate', source: 'gstack',
   },
   {
     id: 'shape-assembled-illustration', impeccableId: 'shape-assembled-illustration', name: 'Shape-assembled illustration',
@@ -807,17 +853,9 @@ export const FONTS_VERIFIED_FREE = {
 // ── Lookups ──
 
 const BY_ID = new Map(DESIGN_SLOP_CATALOG.map(e => [e.id, e]));
-const BY_IMPECCABLE_ID = new Map(
-  DESIGN_SLOP_CATALOG.filter(e => e.impeccableId).map(e => [e.impeccableId as string, e]),
-);
 
 export function catalogEntry(id: string): DesignSlopEntry | undefined {
   return BY_ID.get(id);
-}
-
-/** The catalog entry for a detector rule id, or undefined when the id is unmapped. */
-export function entryForImpeccableId(impeccableId: string): DesignSlopEntry | undefined {
-  return BY_IMPECCABLE_ID.get(impeccableId);
 }
 
 // ── Rendering ──

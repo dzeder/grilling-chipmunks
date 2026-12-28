@@ -19,14 +19,19 @@
  *   judge   — LLM-judge rubric calls: CLAUDE_JUDGE_EVAL_MODEL
  */
 
+import { evalFrontier } from "./eval-frontier";
+
+export const CODEX_EVAL_MODEL = evalFrontier("openai/frontier");
+
 /** The model under test: Anthropic's best code model (Garry, 2026-10-18). */
-export const CLAUDE_CAPTURE_EVAL_MODEL = "claude-opus-5-5";
+export const CLAUDE_CAPTURE_EVAL_MODEL = evalFrontier("anthropic/opus");
 /**
- * The judge is the ruler, not the model under test: its calibration fixtures
- * (test/fixtures/judge-calibration) are keyed to it, so it moves only with a
- * recalibration, never with the model under test.
+ * The judge is the ruler, not the model under test, and it is the newest Fable
+ * (Garry, 2026-11-24: "gstack should always be using latest astra, sol, fable or
+ * opus"). Its check on claude-fable-5-2 against labelled controls is recorded in
+ * test/fixtures/judge-calibration/README.md.
  */
-export const CLAUDE_JUDGE_EVAL_MODEL = "claude-fable-5-1";
+export const CLAUDE_JUDGE_EVAL_MODEL = evalFrontier("anthropic/fable");
 export const DEFAULT_JUDGE_MAX_TOKENS = 8192;
 
 // `as const satisfies` keeps EvalModelKind the literal union
@@ -36,8 +41,8 @@ const DEFAULTS = {
   // Tests needing a cheaper or historical model pass it explicitly or set
   // GSTACK_EVAL_MODEL_CAPTURE / GSTACK_EVAL_MODEL_JUDGE / GSTACK_EVAL_MODEL.
   capture: CLAUDE_CAPTURE_EVAL_MODEL,
-  warmup: "claude-haiku-5-5",
-  distill: "claude-haiku-5-5",
+  warmup: evalFrontier("anthropic/haiku"),
+  distill: evalFrontier("anthropic/haiku"),
   judge: CLAUDE_JUDGE_EVAL_MODEL,
 } as const satisfies Record<string, string>;
 

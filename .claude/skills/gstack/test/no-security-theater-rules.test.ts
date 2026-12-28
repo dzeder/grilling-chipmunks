@@ -1,0 +1,246 @@
+/**
+ * Regression guard: planning, autoplan, security specialist, and Captain plan-gate docs
+ * ban invented restrictions without concrete named harm, carry the one rule that a user's own
+ * text may reach the model they set up (USER_TEXT_RULE), forbid hidden restrictive (recommended) defaults without named harm, and keep real security gates intact.
+ */
+import { describe, expect, test } from 'bun:test';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { dayOneItems } from '../lib/autoplan-gate-items';
+import { ownerIndex, redactOwnerWords } from '../lib/autoplan-owner-words';
+import { RESULT_FORMAT } from '../lib/autoplan-prompts';
+import { SHADOW_PROMPT_VERSION } from '../lib/autoplan-shadow';
+import { USER_TEXT_RULE } from '../lib/user-text-rule';
+import { parseReply, type GateList } from '../lib/gate-list';
+import { generateAskUserFormat } from '../scripts/resolvers/preamble/generate-ask-user-format';
+import { HOST_PATHS, type TemplateContext } from '../scripts/resolvers/types';
+
+const ROOT = path.resolve(import.meta.dir, '..');
+const read = (rel: string) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+const flat = (s: string) => s.replace(/\s+/g, ' ');
+
+// Value: protects=rules 1-4 (concrete harm only, a user's own text may reach the model they configured,
+// no hidden restrictive defaults, real security gates intact) survive template regeneration across all target docs;
+// fails_when=a template edit drops any rule or removes an existing security gate; seam=real generated files;
+// no_claim=live LLM compliance (covered by the security-specialist replay and live evals)
+describe('no invented restrictions or hidden restrictive defaults across planning, review, security, and captain docs', () => {
+  test('generated /autoplan files encode all four rules', () => {
+    const driver = flat(read('autoplan/DRIVER.md'));
+    const skill = flat(read('autoplan/SKILL.md'));
+    const shadow = flat(read('autoplan/shadow-decider.md'));
+    const resultFmt = flat(RESULT_FORMAT('eng', 'abc', '/tmp/r.md'));
+
+    expect(driver).toMatch(/concrete named harm/i);
+    expect(driver).toContain(USER_TEXT_RULE);
+    expect(driver).toMatch(/results?(?:\/| or )coverage/i);
+    expect(driver).toMatch(/public commits\/posts/i);
+    expect(driver).toMatch(/(?:credential\/?)?secret leaks?|credential leaks?/i);
+    expect(driver).toMatch(/destructive(?:\/irreversible)? actions?/i);
+    expect(skill).toContain('Recommend a restriction, or doing less than was asked, only with the concrete harm beside it (data loss, exposed secrets or private data, wider access, spend, an outside effect). Vague caution is not a harm.');
+
+    expect(SHADOW_PROMPT_VERSION).toBe(2);
+    expect(shadow).toMatch(/concrete named harm/i);
+    expect(shadow).toMatch(/already-configured AI model endpoints/i);
+    expect(shadow).toMatch(/public commits or posts/i);
+
+    expect(resultFmt).toMatch(/concrete named harm/i);
+    expect(resultFmt).toContain(USER_TEXT_RULE);
+  });
+
+  test('generated /plan-ceo-review and /plan-eng-review files encode all four rules and keep real security checks', () => {
+    const ceoSkill = flat(read('plan-ceo-review/SKILL.md'));
+    const ceoSections = flat(read('plan-ceo-review/sections/review-sections.md'));
+    const engSkill = flat(read('plan-eng-review/SKILL.md'));
+    const engSections = flat(read('plan-eng-review/sections/review-sections.md'));
+
+    // /plan-eng-review keeps the rule in its section file: its SKILL.md is at the size limit.
+    expect(ceoSkill).toContain(USER_TEXT_RULE);
+    expect(engSections).toContain(USER_TEXT_RULE);
+
+    for (const [name, text] of [
+      ['plan-ceo-review/SKILL.md', ceoSkill],
+      ['plan-eng-review/SKILL.md', engSkill],
+    ] as const) {
+      expect(text, name).toMatch(/concrete (?:named )?harm/i);
+      expect(text, name).toMatch(/coverage/i);
+      expect(text, name).toMatch(/never (?:be )?default `\(recommended\)`/i);
+      expect(text, name).toMatch(/public commits\/posts/i);
+      expect(text, name).toMatch(/destructive actions/i);
+    }
+
+    expect(ceoSections).toMatch(/No hidden restrictive defaults/i);
+    expect(ceoSections).toMatch(/Attack surface/i);
+    expect(ceoSections).toMatch(/input validation/i);
+    expect(ceoSections).toMatch(/Authorization/i);
+    expect(ceoSections).toMatch(/secrets\/credentials/i);
+
+    expect(engSections).toMatch(/narrows requested scope, drops data sources, or adds an unrequested restriction/i);
+    expect(engSections).toMatch(/never mark it `\(recommended\)` unless a concrete named harm/i);
+    expect(engSections).toMatch(/auth, data access, API boundaries/i);
+  });
+
+  test('AskUserQuestion Format enforces concrete-harm and narrowing-option guard on plan review skills without bloating non-plan skills', () => {
+    const makeCtx = (skillName: string): TemplateContext => ({
+      skillName,
+      tmplPath: `${skillName}/SKILL.md.tmpl`,
+      host: 'claude',
+      paths: HOST_PATHS.claude,
+      preambleTier: 3,
+    });
+    for (const skill of ['plan-ceo-review', 'plan-eng-review', 'plan-design-review', 'plan-devex-review']) {
+      const out = generateAskUserFormat(makeCtx(skill));
+      expect(out, skill).toMatch(/No invented scope\/data\/compliance restrictions without concrete named harm/i);
+      expect(out, skill).toMatch(/narrowing option states result\/coverage cost and is never \(recommended\) without named harm/i);
+    }
+    const shipOut = generateAskUserFormat(makeCtx('ship'));
+    expect(shipOut).not.toMatch(/No invented scope\/data\/compliance restrictions/i);
+  });
+
+  test('the red team and the outside voice are told a user\'s own text may reach the model they set up', () => {
+    for (const rel of ['review/sections/review-army.md', 'review/sections/edge-case-audit.md']) expect(flat(read(rel)), rel).toContain(flat(USER_TEXT_RULE));
+  });
+
+  test('capy/skill/gstack/captain.md enforces rules 1-4 and verbatim bulk-approval relay', () => {
+    const cap = flat(read('capy/skill/gstack/captain.md'));
+    expect(cap).toMatch(/Never invent scope, data, or compliance restrictions/i);
+    expect(cap).toMatch(/Text a user wrote or imported reaching a model they configured is how the product works/i);
+    expect(cap).toMatch(/must never be option 1 \(the default recommendation\) unless a concrete named harm/i);
+    expect(cap).toMatch(/When relaying a bulk approval \(`"do it"`\) across agents, quote the owner's exact words and what they were shown rather than hardening recommended options into mandated standing rules/i);
+  });
+
+  test('dayOneItems refuses to recommend leaving out requested scope on vague policy-hold reasons under bulk rec', () => {
+    const items = dayOneItems({
+      firstVersion: false,
+      app: false,
+      noRereview: true,
+      words: { status: 'none', quotes: [] },
+      dayOne: { status: 'none', rows: [] },
+      cuts: [
+        'Asked for: including support tickets; leave out: policy not yet confirmed',
+        'Asked for: sending replies from the watch; size: two days; leave out: the watch API is read-only this year',
+      ],
+      verified: new Set(),
+      ruled: new Set(),
+    });
+    expect(items).toHaveLength(2);
+    const [policyHold, concreteLimit] = items;
+    expect(policyHold!.recommended).toBe('a');
+    expect(policyHold!.recommended_basis).toMatch(/names no concrete harm/i);
+    expect(concreteLimit!.recommended).toBe('b');
+
+    const gate: GateList = {
+      schema_version: 1,
+      run: 'test-vague-hold',
+      gate_rev: 1,
+      items: items.map((item, idx) => ({
+        id: `uc${idx + 1}`,
+        title: item.title,
+        kind: item.kind,
+        recommended: item.recommended,
+        options: item.options,
+      })),
+    };
+    const parsed = parseReply('rec', gate);
+    expect(parsed.valid).toBe(true);
+    expect(parsed.pending).toEqual([]);
+    const chosen = Object.fromEntries(parsed.choices.map(c => [c.id, c.chosen]));
+    expect(chosen).toEqual({ uc1: 'a', uc2: 'b' });
+  });
+
+  test('dayOneItems quote path preserves owner-words redaction and keeps concrete harms recommending leave-out', () => {
+    const vagueReason = 'policy not yet confirmed';
+    const quoteItems = dayOneItems({
+      firstVersion: true,
+      app: false,
+      noRereview: true,
+      words: {
+        status: 'ok',
+        quotes: [
+          { n: 1, who: 'The owner', text: 'include internal tickets', line: { kind: 'choice', size: 'one day', leave_out: vagueReason } },
+          { n: 2, who: 'The owner', text: 'sync external notes', line: { kind: 'choice', size: 'two days', leave_out: 'notes need a second helper permission' } },
+        ],
+      },
+      dayOne: { status: 'none', rows: [] },
+      cuts: [],
+      verified: new Set(),
+      ruled: new Set(),
+    }).filter(i => i.item_class === 'owner_choice');
+    expect(quoteItems).toHaveLength(2);
+    expect(quoteItems[0]!.recommended).toBe('a');
+    expect(quoteItems[0]!.recommended_basis).toMatch(/reason to leave it out: policy not yet confirmed/i);
+    expect(quoteItems[1]!.recommended).toBe('b');
+
+    const owner = ownerIndex([], { reasons: [vagueReason] });
+    const redacted = redactOwnerWords(quoteItems[0]!.recommended_basis!, owner);
+    expect(redacted.redacted).toBeGreaterThan(0);
+    expect(redacted.text).not.toContain(vagueReason);
+
+    for (const vague of [
+      'policy not yet confirmed',
+      'policy not confirmed',
+      'policy not confirmed yet',
+      'pending legal review',
+      'compliance review pending',
+      'compliance pending',
+      'waiting on policy',
+      'until legal signs off',
+      'unclear policy',
+      'TBD policy',
+      'governance hold',
+      'governance',
+      'awaiting policy sign-off',
+      'out of an abundance of caution',
+      'just to be extra safe for now',
+      'for now: policy is not yet approved',
+    ]) {
+      const [item] = dayOneItems({
+        firstVersion: false,
+        app: false,
+        noRereview: true,
+        words: { status: 'none', quotes: [] },
+        dayOne: { status: 'none', rows: [] },
+        cuts: [`Asked for: feature x; leave out: ${vague}`],
+        verified: new Set(),
+        ruled: new Set(),
+      });
+      expect(item!.recommended, vague).toBe('a');
+    }
+
+    for (const concreteHarm of [
+      'sends patient PII to an unvetted vendor, pending compliance review',
+      'chat needs to be safe for kids and moderation is not built',
+      'irreversible deletion with no undo, just to be safe until backups exist',
+      'to be safe: deletes user rows',
+      'pending compliance review; the provider retains unredacted patient records',
+      'legal requires written consent before exporting user records',
+    ]) {
+      const [item] = dayOneItems({
+        firstVersion: false,
+        app: false,
+        noRereview: true,
+        words: { status: 'none', quotes: [] },
+        dayOne: { status: 'none', rows: [] },
+        cuts: [`Asked for: forward ticket attachments; leave out: ${concreteHarm}`],
+        verified: new Set(),
+        ruled: new Set(),
+      });
+      expect(item!.recommended, concreteHarm).toBe('b');
+      expect(item!.title, concreteHarm).toContain('forward ticket attachments');
+      expect(item!.title, concreteHarm).not.toContain('unredacted patient records');
+    }
+
+    const startMs = performance.now();
+    const [adversarialInput] = dayOneItems({
+      firstVersion: false,
+      app: false,
+      noRereview: true,
+      words: { status: 'none', quotes: [] },
+      dayOne: { status: 'none', rows: [] },
+      cuts: [`Asked for: feature x; leave out: ${'governance hold for now '.repeat(40)}x`],
+      verified: new Set(),
+      ruled: new Set(),
+    });
+    expect(performance.now() - startMs).toBeLessThan(200);
+    expect(adversarialInput!.recommended).toBe('b');
+  });
+});

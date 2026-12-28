@@ -1,7 +1,6 @@
 <!-- AUTO-GENERATED from transcript-gate.md.tmpl — do not edit directly -->
 <!-- Regenerate: bun run gen:skill-docs -->
-After memory sync is wired (Step 7) but before persisting the CLAUDE.md
-config (Step 8), ask whether this machine's coding-agent session
+After memory sync is wired (Step 7) and before Step 8, ask whether this machine's coding-agent session
 transcripts may go into gbrain. Curated `~/.gstack/` artifacts (learnings,
 timeline, plans, designs, retros) sync whatever the answer; this question
 covers transcripts only. Transcripts are ingested only after the user picks
@@ -34,8 +33,8 @@ fi
 Size the question with two probes. `--sources transcript` makes the probe
 count transcripts even though none are consented yet:
 ```bash
-bun --no-env-file --config=/dev/null run ~/.claude/skills/gstack/bin/gstack-memory-ingest.ts --probe --sources transcript
-bun --no-env-file --config=/dev/null run ~/.claude/skills/gstack/bin/gstack-memory-ingest.ts --probe --sources transcript --all-history
+bun --no-env-file --config=/dev/null --tsconfig-override=/dev/null run ~/.claude/skills/gstack/bin/gstack-memory-ingest.ts --probe --sources transcript
+bun --no-env-file --config=/dev/null --tsconfig-override=/dev/null run ~/.claude/skills/gstack/bin/gstack-memory-ingest.ts --probe --sources transcript --all-history
 ```
 Read `Total files in window`, `Total bytes` and the estimate from each.
 
@@ -45,11 +44,11 @@ Read `Total files in window`, `Total bytes` and the estimate from each.
 
 Yes means `recent` (then ask the scope question below); No stores `off`.
 
-**Otherwise**, AskUserQuestion with the counts. Name both session sources
+**Otherwise**, AskUserQuestion with the counts. Name all three session sources
 and the destination brain from Step 4: the user's Supabase brain (Paths 1,
 2a, 2b) or the local PGLite brain on this machine (Path 3).
 
-> "Found <N_recent> Claude Code and Codex sessions from the last 90 days
+> "Found <N_recent> Claude Code, Codex, and Gemini CLI sessions from the last 90 days
 > (<N_all> in all history, <bytes>) across the projects on this machine
 > that your repo policy allows. Ingest them into your <Supabase | local
 > PGLite> brain?
@@ -86,13 +85,13 @@ Then store the scope, then the mode value (never the letter; `new` stores
 ~/.claude/skills/gstack/bin/gstack-config set transcript_repos "$(git remote get-url origin)"  # only this repo
 ~/.claude/skills/gstack/bin/gstack-config unset transcript_repos                                 # every repo
 ~/.claude/skills/gstack/bin/gstack-config set transcript_ingest_mode <recent|all|off|new@$(date -u +%Y-%m-%dT%H:%M:%SZ)>
-bun --no-env-file --config=/dev/null run ~/.claude/skills/gstack/lib/transcript-consent.ts --describe
+bun --no-env-file --config=/dev/null --tsconfig-override=/dev/null run ~/.claude/skills/gstack/lib/transcript-consent.ts --describe
 ```
 Tell the user the `--describe` line: what will be ingested, in words.
 
 For `recent`, `all` or `new@…`, run the first sync now:
 ```bash
-bun --no-env-file --config=/dev/null run ~/.claude/skills/gstack/bin/gstack-gbrain-sync.ts --full --no-brain-sync
+bun --no-env-file --config=/dev/null --tsconfig-override=/dev/null run ~/.claude/skills/gstack/bin/gstack-gbrain-sync.ts --full --no-brain-sync
 ```
 (`--no-brain-sync` because Step 7 already wired that path; this runs the
 code import and memory ingest stages, and `all` walks the full history.)

@@ -136,10 +136,19 @@ describe('setup: _browser_hint', () => {
     expect(extractFn('_browser_hint')).toContain('[ "${GSTACK_SKIP_ASIDE:-}" != "1" ] && command -v aside');
   });
 
-  test('GSTACK_SKIP_ASIDE=1 with Aside on PATH, bootstrap fine → treated as Aside absent: the fallback line, never Aside (primary)', () => {
+  test('GSTACK_SKIP_ASIDE=1 with Aside on PATH, bootstrap fine → gstack browser, Aside named as skipped, never Aside (primary)', () => {
     const out = runHint({ aside: true, reason: '', skipAside: '1' });
-    expect(out).toContain('browser: gstack browser (fallback). Install Aside for the primary path: aside.com (macOS 15+)');
+    expect(out).toContain('browser: gstack browser; Aside skipped by request (GSTACK_SKIP_ASIDE=1)');
     expect(out).not.toContain('Aside (primary)');
+  });
+
+  test('GSTACK_SKIP_ASIDE=1 never asks to install Aside, whatever happened to the bundled browser', () => {
+    for (const aside of [true, false]) for (const reason of ['', 'chromium-install', 'skipped']) {
+      const out = runHint({ aside, reason, skipAside: '1' });
+      expect(out).toContain('Aside skipped by request (GSTACK_SKIP_ASIDE=1)');
+      expect(out).not.toMatch(/install aside|aside\.com/i);
+      if (reason) expect(out).toContain('re-run ./setup');
+    }
   });
 
   test('GSTACK_SKIP_ASIDE=1 with Aside on PATH, bootstrap failed → none available; Aside is not promised', () => {
@@ -182,7 +191,7 @@ describe('setup: Chromium bootstrap summary is Aside-aware', () => {
     const out = runSummary({ aside: false, reason: 'chromium-install' });
     expect(out).toContain('Browser unavailable: Chromium bootstrap did not complete (chromium-install)');
     expect(out).toContain('Skills that need it:');
-    for (const skill of ['/qa', '/qa-only', '/design-review', '/browse', 'make-pdf', '/pair-agent']) {
+    for (const skill of ['/canary', '/browse', 'make-pdf', '/pair-agent']) {
       expect(out).toContain(skill);
     }
     expect(out).not.toContain('Aside is installed');
@@ -233,5 +242,23 @@ describe('setup: Chromium bootstrap summary is Aside-aware', () => {
     const absent = runSummary({ aside: false, reason: 'chromium-install' });
     expect(absent).toContain(`Skills that need it: ${browser}.`);
     expect(summaryLists(absent)).toEqual({ aside, browser });
+  });
+
+  test('new post-install failure codes surface accurately in _browser_hint and summary without unconditional sandbox advice', () => {
+    for (const reason of ['post-install-missing-libs', 'post-install-navigate', 'post-install-close', 'post-install-launch']) {
+      const hint = runHint({ aside: false, reason });
+      expect(hint).toContain('browser: none available');
+      expect(hint).toContain(reason);
+      const summary = runSummary({ aside: false, reason });
+      expect(summary).toContain(`Browser unavailable: Chromium bootstrap did not complete (${reason}).`);
+      expect(summary).not.toContain('GSTACK_CHROMIUM_NO_SANDBOX');
+      expect(summary).not.toContain('AppArmor');
+      if (reason !== 'post-install-missing-libs') {
+        expect(summary).not.toContain('Ubuntu');
+      }
+    }
+    const sandboxSummary = runSummary({ aside: false, reason: 'post-install-sandbox' });
+    expect(sandboxSummary).toContain('Browser unavailable: Chromium bootstrap did not complete (post-install-sandbox).');
+    expect(sandboxSummary).toContain('GSTACK_CHROMIUM_NO_SANDBOX=1');
   });
 });

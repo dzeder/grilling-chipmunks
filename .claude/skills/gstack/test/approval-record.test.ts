@@ -4,13 +4,13 @@
  * the ship receipt never reads as a citation, idempotent autoplan import, and
  * the Capy Drive mirror with its "unavailable" state.
  */
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { parseCitations } from '../lib/approval-citations';
-import { APPROVALS_TABLE_HEADER, branchKey, buildRow, cell, importAutoplan, pathLabels, readRecord, renderRecord, type StoreLocation } from '../lib/approval-record';
+import { APPROVALS_TABLE_HEADER, branchKey, buildRow, captainApprovalsDir, cell, importAutoplan, locate, pathLabels, readRecord, renderRecord, type StoreLocation } from '../lib/approval-record';
 
 const ROOT = path.resolve(import.meta.dir, '..');
 const dirs: string[] = [];
@@ -86,18 +86,6 @@ describe('gstack-approvals add and render', () => {
     const control = bin(['add', '--ask', 'ok', '--words', 'call me on 40477638211 or +14155550123', '--by', 'g', '--scope', 's'], { cwd, env: { GSTACK_STATE_ROOT: state } });
     expect(control.status).toBe(3);
     expect(control.err).toContain('pii.phone.e164');
-  });
-
-  test("the owner's grant for a stop head whose short sha is all digits records (Free Tests 41667825418, 41766865679)", () => {
-    const cwd = repo(); const state = tmp('appr-state-');
-    const ask = 'Owner grant: one scoped fix-check after round 2 (review_loop_grant 367120488513)';
-    const r = bin(['add', '--ask', ask, '--words', 'do it', '--by', 'GStack Minder', '--scope', 'this /ship invocation'], { cwd, env: { GSTACK_STATE_ROOT: state } });
-    expect(r.status, r.err).toBe(0);
-    const file = /^APPROVAL_RECORDED: a-[0-9a-f]{12} (.*\.jsonl)$/m.exec(r.out)![1]!;
-    expect(fs.readFileSync(file, 'utf8')).toContain('review_loop_grant 367120488513');
-    const control = bin(['add', '--ask', 'Owner grant (review_loop_grant 367120488513), call 367120488513 first', '--words', 'do it', '--by', 'g', '--scope', 's'], { cwd, env: { GSTACK_STATE_ROOT: state } });
-    expect(control.status).toBe(3);
-    expect(control.err).toContain('field ask: pii.phone.e164');
   });
 
   test('missing fields, bad outcomes and impossible dates are usage errors', () => {
@@ -470,24 +458,6 @@ describe('import --autoplan', () => {
     expect(rows.map(r => [r.source, r.outcome, r.pending])).toEqual([[`autoplan:${b}@gate_rev=1`, 'approved', 'none']]);
   });
 
-  // Value: protects=the run id interactive /autoplan mints (autoplan/SKILL.md.tmpl's RUN_ID line) imports on a branch whose name ends in
-  //   digits; fails_when=the id puts those digits straight before the date stamp, which pii.phone.e164 and pii.cc read as a phone or card
-  //   number, so the import is refused (#4402); why_new=the interactive cases above use branch names without digits; seam=none
-  test('the run id interactive /autoplan mints on a numbered branch imports', () => {
-    const tmpl = fs.readFileSync(path.join(ROOT, 'autoplan', 'SKILL.md.tmpl'), 'utf8');
-    const stamp = /^DATETIME=\$\(date \+([^)]+)\)$/m.exec(tmpl)![1]!.replace(/%([YmdHMS])/g, (_, c: string) => ({ Y: '2026', m: '11', d: '22', H: '09', M: '33', S: '21' } as Record<string, string>)[c]!);
-    const minted = (/^_ID=([^;\s]+);/m.exec(tmpl) ?? /^echo "RUN_ID=([^"]+)"/m.exec(tmpl))![1]!.replace(/\$\{?BRANCH\}?/, '<branch>').replace(/\$\{?DATETIME\}?/, stamp);
-    const run = path.join(tmp('appr-run-'), 'autoplan');
-    fs.mkdirSync(run);
-    for (const branch of ['fix-4402', 'gsta-802', '4402']) {
-      const id = minted.replace('<branch>', branch);
-      fs.writeFileSync(path.join(run, 'decisions.jsonl'), JSON.stringify({ schema_version: 1, run: id, id: `${id}-p1`, label: 'P1', title: 'Plan approval',
-        options: ['a', 'b'], recommended: 'a', kind: 'approval', status: 'approved', gate_rev: 1, chosen: 'a', answered_at: '2026-11-22T10:50:00.000Z', reply: 'a' }) + '\n');
-      const rows = importAutoplan(run, 'b', 'owner');
-      expect([branch, 'code' in rows ? rows.message : rows.map(r => r.source)]).toEqual([branch, [`autoplan:${id}@gate_rev=1`]]);
-    }
-  });
-
   test('an unanswered gate imports nothing and says why', () => {
     const run = tmp('appr-run-');
     fs.writeFileSync(path.join(run, 'decisions.jsonl'), JSON.stringify({ schema_version: 1, run: 'run-1', id: 'run-1-p1', label: 'P1', status: 'pending', gate_rev: 1 }) + '\n');
@@ -558,6 +528,96 @@ describe('Capy mirror', () => {
     expect(read.rows.map(r => r.ask).sort()).toEqual(['a', 'b']);
     expect(read.state).toBe('present');
   });
+
+  // Value: protects=#5017: when multiple ~/.capy/drive/captain-* drives are mounted and only one holds approvals/,
+  //   gstack-approvals never mirrors rows into that unrelated Captain's drive; fails_when=captainApprovalsDir picks
+  //   captain-alpha/approvals because captain-beta lacks approvals/, or leaks rows across crews; seam=captainApprovalsDir + locate + bin/gstack-approvals
+  test('multiple mounted captain-* drives never leak rows into the one holding approvals/ (#5017)', () => {
+    const base = tmp('appr-multi-captain-');
+    const home = path.join(base, 'home');
+    const drive = path.join(home, '.capy', 'drive');
+    const alphaApprovals = path.join(drive, 'captain-alpha', 'approvals');
+    const betaDir = path.join(drive, 'captain-beta');
+    fs.mkdirSync(alphaApprovals, { recursive: true });
+    fs.mkdirSync(betaDir, { recursive: true });
+    const cwd = repo('lane/x');
+    const state = path.join(base, 'state');
+    const env = { GSTACK_CAPY: '1', HOME: home, GSTACK_STATE_ROOT: state } as NodeJS.ProcessEnv;
+
+    // Without a project-user folder or GSTACK_APPROVALS_DIR: writes locally only, zero files in captain-alpha/approvals.
+    expect(captainApprovalsDir(env)).toBeUndefined();
+    const locNone = locate({ cwd, env, branch: 'lane/x' });
+    if ('code' in locNone) throw new Error(locNone.message);
+    expect(locNone.mirror).toBeUndefined();
+    expect(locNone.read_also).toEqual([]);
+    const addNone = bin(ADD, { cwd, env: { GSTACK_CAPY: '1', HOME: home, GSTACK_STATE_ROOT: state } });
+    expect(addNone.status, addNone.err).toBe(0);
+    expect(addNone.out).not.toContain('mirror=');
+    expect(fs.readdirSync(alphaApprovals)).toEqual([]);
+
+    // With a project-user folder present: falls back to project-user drive and never reads or writes captain-alpha.
+    const projectUser = path.join(drive, 'project-user-myrepo-owner');
+    fs.mkdirSync(projectUser, { recursive: true });
+    const locUser = locate({ cwd, env, branch: 'lane/x' });
+    if ('code' in locUser) throw new Error(locUser.message);
+    expect(locUser.mirror_source).toBe('project-user drive');
+    expect(locUser.mirror).toContain(path.join(projectUser, 'approvals'));
+    expect(locUser.read_also).toEqual([]);
+    const addUser = bin(ADD, { cwd, env: { GSTACK_CAPY: '1', HOME: home, GSTACK_STATE_ROOT: state } });
+    expect(addUser.status, addUser.err).toBe(0);
+    expect(addUser.out).toContain(`mirror=${path.join(projectUser, 'approvals')}`);
+    expect(fs.readdirSync(alphaApprovals)).toEqual([]);
+
+    // With GSTACK_APPROVALS_DIR explicitly set: binds strictly to that directory, never reads captain-alpha.
+    const explicit = path.join(betaDir, 'approvals');
+    fs.mkdirSync(explicit, { recursive: true });
+    const locExplicit = locate({ cwd, env: { ...env, GSTACK_APPROVALS_DIR: explicit }, branch: 'lane/x' });
+    if ('code' in locExplicit) throw new Error(locExplicit.message);
+    expect(locExplicit.mirror_source).toBe('GSTACK_APPROVALS_DIR');
+    expect(locExplicit.mirror).toContain(explicit);
+    expect((locExplicit.read_also ?? []).every(p => !p.includes('captain-alpha'))).toBe(true);
+    const addExplicit = bin(ADD, { cwd, env: { GSTACK_CAPY: '1', HOME: home, GSTACK_STATE_ROOT: state, GSTACK_APPROVALS_DIR: explicit } });
+    expect(addExplicit.status, addExplicit.err).toBe(0);
+    expect(addExplicit.out).toContain(`mirror=${explicit}`);
+    expect(fs.readdirSync(alphaApprovals)).toEqual([]);
+
+    // Removing captain-beta leaves one Captain drive; a stray captain-* regular file is ignored, while a broken symlink fails closed.
+    fs.rmSync(betaDir, { recursive: true, force: true });
+    fs.writeFileSync(path.join(drive, 'captain-notes.txt'), 'not a drive\n');
+    expect(captainApprovalsDir(env)).toBe(alphaApprovals);
+    if (process.platform !== 'win32') {
+      const broken = path.join(drive, 'captain-offline');
+      fs.symlinkSync(path.join(base, 'missing-drive'), broken);
+      expect(captainApprovalsDir(env)).toBeUndefined();
+      fs.unlinkSync(broken);
+      expect(captainApprovalsDir(env)).toBe(alphaApprovals);
+    }
+
+    // An unreadable second mountpoint (ENOTCONN/ESTALE on statSync/lstatSync) also fails closed instead of dropping the entry.
+    const staleMount = path.join(drive, 'captain-disconnected');
+    fs.mkdirSync(staleMount, { recursive: true });
+    const origStat = fs.statSync;
+    const origLstat = fs.lstatSync;
+    const enotconn = Object.assign(new Error('transport endpoint is not connected'), { code: 'ENOTCONN' });
+    const sSpy = spyOn(fs, 'statSync').mockImplementation(((p: fs.PathLike, ...rest: unknown[]) => {
+      if (String(p) === staleMount) throw enotconn;
+      return (origStat as (...args: unknown[]) => fs.Stats)(p, ...rest);
+    }) as typeof fs.statSync);
+    const lSpy = spyOn(fs, 'lstatSync').mockImplementation(((p: fs.PathLike, ...rest: unknown[]) => {
+      if (String(p) === staleMount) throw enotconn;
+      return (origLstat as (...args: unknown[]) => fs.Stats)(p, ...rest);
+    }) as typeof fs.lstatSync);
+    try {
+      expect(captainApprovalsDir(env)).toBeUndefined();
+      const locStale = locate({ cwd, env, branch: 'lane/x' });
+      if ('code' in locStale) throw new Error(locStale.message);
+      expect(locStale.mirror_source).toBe('project-user drive');
+      expect(locStale.mirror).not.toContain('captain-alpha');
+    } finally {
+      sSpy.mockRestore();
+      lSpy.mockRestore();
+    }
+  });
 });
 
 describe('import --autoplan --stack', () => {
@@ -610,49 +670,10 @@ describe('APPROVAL_RECORD_INVALID names the failed check and no other command (#
     return { cwd, env: { GSTACK_STATE_ROOT: tmp('appr-state-') } };
   };
   const split = (err: string) => { const at = err.indexOf('; fix: '); return { why: err.slice(0, at), fix: err.slice(at + 7) }; };
-  const RULE = ['rule', '--finding', 'a.txt:1:docs', '--head', 'HEAD', '--reason', 'synthetic'];
-  const REF = 'SHIP-161:2026-11-22T18:42:14Z';
-  const BAD = 'ship-161:2026-11-22T18:40:00Z';
 
-  test('rule: a bad ref is refused for its shape alone, without echoing it; a good ref still records', () => {
+  test('the fix clause of lane-exception names no flag of add', () => {
     const o = committed();
-    const r = bin([...RULE, '--words', 'A', '--by', 'owner', '--owner-ref', BAD], o);
-    expect([r.status, r.err]).toEqual([2, expect.stringContaining('(APPROVAL_RECORD_INVALID)')]);
-    const { why } = split(r.err);
-    expect(why).toContain('--owner-ref');
-    expect(why).toMatch(/uppercase/);
-    expect(why).not.toContain(BAD);
-    expect(why).not.toContain('--words');
-    expect(why).not.toContain('--by');
-    const ok = bin([...RULE, '--words', 'A', '--by', 'owner', '--owner-ref', REF], o);
-    expect(ok.status, ok.err).toBe(0);
-  });
-
-  test('rule: a good ref without --words names --words alone, and without --by names --by alone', () => {
-    const noWords = split(bin([...RULE, '--by', 'owner', '--owner-ref', REF], committed()).err).why;
-    expect(noWords).toContain('--words');
-    expect(noWords).not.toContain('--by');
-    expect(noWords).not.toMatch(/uppercase/);
-    const noBy = split(bin([...RULE, '--words', 'A', '--owner-ref', REF], committed()).err).why;
-    expect(noBy).toContain('--by');
-    expect(noBy).not.toContain('--words');
-    expect(noBy).not.toMatch(/uppercase/);
-  });
-
-  test('round-grant: a bad ref is refused for its shape alone; a good ref without --words names --words', () => {
-    const grant = ['round-grant', '--pr', '7', '--head', 'HEAD', '--kind', 'extra-round', '--reason', 'r', '--by', 'Captain'];
-    const bad = split(bin([...grant, '--owner-ref', 'ship-161:x', '--words', 'w'], committed()).err).why;
-    expect(bad).toMatch(/uppercase/);
-    expect(bad).not.toContain('ship-161');
-    expect(bad).not.toContain('--words');
-    const noWords = split(bin([...grant, '--owner-ref', REF], committed()).err).why;
-    expect(noWords).toContain('--words');
-    expect(noWords).not.toMatch(/uppercase/);
-  });
-
-  test('the fix clause of rule, round-grant, lane-exception and gate names no flag of add', () => {
-    const o = committed();
-    for (const args of [[...RULE, '--words', 'A', '--by', 'owner', '--owner-ref', BAD], ['round-grant'], ['lane-exception'], ['gate']]) {
+    for (const args of [['lane-exception']]) {
       const r = bin(args, o);
       expect([args[0], r.status, r.err]).toEqual([args[0], 2, expect.stringContaining('(APPROVAL_RECORD_INVALID)')]);
       const { fix } = split(r.err);
@@ -664,3 +685,83 @@ describe('APPROVAL_RECORD_INVALID names the failed check and no other command (#
   });
 });
 
+// Value: protects=gstack-approvals add accepts relayed channel provenance tokens (<channel>:<chat_id>:<msg_id>)
+//   in --source including positive and negative Telegram supergroup IDs without relaxing phone or card detection (#5523);
+//   fails_when=pii.phone.e164 or pii.cc refuses a valid relayed --source token, or lets a phone number or credit card slip past;
+//   seam=lib/approval-record.ts buildRow and bin/gstack-approvals add
+describe('relayed channel provenance tokens in --source (#5523)', () => {
+  test('accepts positive and negative numeric chat IDs in --source and refuses phone numbers, cards, and non-source fields', () => {
+    const cwd = repo();
+    const state = tmp('appr-state-');
+
+    const accepted = [
+      'telegram:1234567890:42',
+      'telegram:-1234567890:42',
+      'telegram:-1001234567890:42',
+      'telegram:-1001234567896:42', // 13-digit supergroup ID whose digits pass Luhn
+      'telegram:-1001234567890:9876543210',
+      'slack:1234567890:42',
+    ];
+    for (const [i, source] of accepted.entries()) {
+      const r = bin([
+        'add', '--outcome', 'standing', '--by', 'owner', '--source', source,
+        '--ask', `Approve relayed ${i}`, '--words', 'do it', '--scope', 'one merge',
+      ], { cwd, env: { GSTACK_STATE_ROOT: state } });
+      expect([source, r.status, r.err]).toEqual([source, 0, '']);
+      const file = /^APPROVAL_RECORDED: a-[0-9a-f]{12} (.*\.jsonl)$/m.exec(r.out)![1]!;
+      expect(fs.readFileSync(file, 'utf8')).toContain(`"source":"${source}"`);
+    }
+
+    const refusedPhones = [
+      'call +14155552671 now',
+      'telegram:+14155552671:42',
+      'telegram:415-555-2671:42',
+      'telegram:1234567890:42 +14155552671',
+      'phone:14155552671:42',
+      'sms:14155552671:42',
+      'whatsapp:14155552671:42',
+      'imessage:14155552671:42',
+      'signal:14155552671:42',
+      'cellphone:14155552671:42',
+      'phone2:14155552671:42',
+      'whatsapp1:14155552671:42',
+      'contact:14155552671:42',
+      'a-14155552671:1:2',
+    ];
+    for (const source of refusedPhones) {
+      const r = bin([
+        'add', '--outcome', 'standing', '--by', 'owner', '--source', source,
+        '--ask', 'Approve', '--words', 'do it', '--scope', 'one merge',
+      ], { cwd, env: { GSTACK_STATE_ROOT: state } });
+      expect([source, r.status, r.err]).toEqual([source, 3, expect.stringContaining('field source: pii.phone.e164')]);
+    }
+
+    for (const source of [
+      'card:4111111111111111:123',
+      'card:-4111111111111111:123',
+      'card:-1001234567896:123',
+      'card:-100123456789014:123',
+      'telegram:-1001234567890:4111111111111111',
+    ]) {
+      const refusedCard = bin([
+        'add', '--outcome', 'standing', '--by', 'owner', '--source', source,
+        '--ask', 'Approve', '--words', 'do it', '--scope', 'one merge',
+      ], { cwd, env: { GSTACK_STATE_ROOT: state } });
+      expect([source, refusedCard.status, refusedCard.err]).toEqual([source, 3, expect.stringContaining('field source: pii.cc')]);
+    }
+
+    const refusedInWords = bin([
+      'add', '--outcome', 'standing', '--by', 'owner', '--source', 'manual',
+      '--ask', 'Approve', '--words', 'telegram:1234567890:42', '--scope', 'one merge',
+    ], { cwd, env: { GSTACK_STATE_ROOT: state } });
+    expect([refusedInWords.status, refusedInWords.err]).toEqual([3, expect.stringContaining('field words: pii.phone.e164')]);
+  });
+});
+
+// Value: protects=GST-3562 part 4 removed the round-grant and fix-check clearing modules with every caller; fails_when=either
+//   comes back as a second path that grants rounds or clears fix-checks; seam=the repository tree
+describe('the grant and fix-check modules stay removed (GST-3562 part 4)', () => {
+  test('lib/review-round-grant.ts and lib/fix-check-clearing.ts are gone', () => {
+    for (const f of ['lib/review-round-grant.ts', 'lib/fix-check-clearing.ts']) expect([f, fs.existsSync(path.join(ROOT, f))]).toEqual([f, false]);
+  });
+});

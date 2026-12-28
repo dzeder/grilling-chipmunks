@@ -16,26 +16,15 @@ const ROOT = path.resolve(import.meta.dir, '..');
 const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-outside-preflight-'));
 afterAll(() => fs.rmSync(TEMP, { recursive: true, force: true }));
 
-test('adversarial outside failures retain the required native pass without duplicate dispatch', () => {
+test('a failed outside voice is missing coverage: no other reviewer takes its place', () => {
   for (const host of ALL_HOST_CONFIGS) {
-    for (const skillName of ['ship', 'review']) {
+    for (const skillName of ['review']) {
       const ctx: TemplateContext = { host: host.name, skillName, tmplPath: `${skillName}/SKILL.md.tmpl`, paths: HOST_PATHS[host.name] };
-      const preflight = outsideVoicePreflight(ctx, { disabledBehavior: 'codex-only' });
-      expect(preflight).toMatch(/(?:do not dispatch a duplicate|without duplicating it)/);
-      expect(preflight).not.toMatch(/fall(?:ing)? back to (?:a|the) .*subagent/i);
       const output = generateAdversarialStep(ctx);
-      expect(output).toContain(skillName === 'ship' ? 'adversarial subagent (on `DISPATCH: adversarial-native`)' : 'adversarial subagent (always runs)');
-      expectMentions(output, [skillName === 'ship' ? ['native', 'follows', 'DISPATCH'] : ['do not', 'dispatch', 'retain']], 'output');
-      expect(output.match(skillName === 'ship' ? /A dispatched native pass runs once either way; outside output cannot complete it\./g : /Retain the required native pass without duplicating it; it cannot complete outside coverage\./g)).toHaveLength(2);
+      expect(output).toContain(`Say so; it is never a pass, and nothing else replaces it.`);
+      expect(output).not.toMatch(/fall(?:ing)? back to (?:a|the) .*subagent/i);
+      expect(output).not.toMatch(/Retain the required native pass|native-review instructions|DISPATCH: adversarial-native|Edge-case audit subagent/);
       expect(output).not.toContain("Use the caller's fallback");
-      expectMentions(output, [['only', 'non-blocking', 'adversarial']], 'output');
-      expect(output).toContain('GATE: MISSING COVERAGE');
-      // C2: the gate names what missing coverage does instead of an unnamed "existing user decision flow".
-      if (output.includes('Only a completed response with severity tags')) {
-        expect(output).toContain('→ GATE: MISSING COVERAGE; no fix question.');
-        expect(outsideVoiceInvocation(ctx)).toContain('missing coverage is never clean/PASS');
-        expect(output).not.toContain('preserve the existing user decision flow');
-      }
       expect(outsideVoiceInvocation(ctx)).toContain("Use the caller's fallback; missing coverage is never clean/PASS.");
       const disabled = outsideVoicePreflight(ctx, { disabledBehavior: 'skip-all' });
       expect(disabled).toMatch(/(?:do NOT fall back|Disabled ends this entire extra review step)/);
@@ -71,16 +60,17 @@ test('CEO and Eng describe the actual disabled route and completion validator', 
       const prompt = output.slice(output.lastIndexOf('\n"', promptEnd) + 1, promptEnd);
       expect(prompt.startsWith('"')).toBe(true);
       expect(prompt.split('\n')[0]).toContain('.claude/skills/');
-      expect(prompt).toContain('Write Recommendation: <action> because <specific reason>');
+      expect(prompt).toContain('Write Recommendation: <action> because <specific reason> on its own line directly above `VERDICT:`');
       expect(prompt).toContain(OUTSIDE_VERDICT_REQUEST);
       expectMentions(prompt, [['no', 'findings', 'explain']], 'prompt');
       const invocation = outsideVoiceInvocation(ctx);
+      expect(invocation).toContain('standalone Recommendation line directly above `VERDICT:`');
       expect(invocation).toContain('missing Recommendation: <action> because <reason> markers');
       expect(invocation).not.toContain('score/severity/completion');
       if (skillName === 'plan-eng-review') {
         const routing = output.slice(output.indexOf('**Outcome routing:**'), output.indexOf('**Disabled is a terminal branch'));
         expect(routing).toMatch(/\| Disabled \|[^\n]*No prompt, outside process or native replacement\./);
-        expect(routing).toMatch(/\| Any other mode \(`not_installed`, `under_current_harness`\) \|[^\n]*Native fallback\./);
+        expect(routing).toMatch(/\| Any other mode \(`not_installed`, `offline`, `under_current_harness`\) \|[^\n]*Native fallback\./);
         expect(routing).toMatch(/\| Outside execution or output validation fails \|[^\n]*finish termination, then use Native fallback\./);
         expect(routing).toMatch(/\| Native fallback unavailable or fails \|[^\n]*No clean-review credit\./);
         const fallback = output.slice(output.indexOf('**Native fallback'), output.indexOf('Dispatch via the Agent tool'));
@@ -126,7 +116,7 @@ test('plan-review and doc-review run headers admit only the CODEX_MODE values th
       const ctx: TemplateContext = { host: host.name, skillName, tmplPath: `${skillName}/SKILL.md.tmpl`, paths: HOST_PATHS[host.name] };
       const output = generateCodexPlanReview(ctx);
       const where = `${host.name} ${skillName}`;
-      expect(fenceModes(output), where).toEqual(['disabled', 'not_installed', 'ready', 'under_current_harness']);
+      expect(fenceModes(output), where).toEqual(['disabled', 'not_installed', 'offline', 'ready', 'under_current_harness']);
       expect(headers(output), where).toEqual([`**If \`CODEX_MODE: ready\` — run ${outsideVoiceFor(ctx).label}:**`]);
       const run = output.slice(output.indexOf(headers(output)[0]), output.indexOf('**Native fallback'));
       expect(run, where).not.toMatch(/\bor `?unverified|CODEX_MODE[^\n]*unverified/);
@@ -185,7 +175,7 @@ function fixture() {
   const capture = path.join(dir, 'capture.json');
   const fake = path.join(dir, 'fake-claude.ts');
   fs.writeFileSync(fake, `const prompt=await Bun.stdin.text(); await Bun.write(process.env.FIXTURE_CAPTURE!,JSON.stringify({prompt,args:process.argv.slice(2)})); console.log(JSON.stringify({result:'No issues found.\\nRecommendation: ship because the isolated fixture completed its review.\\nVERDICT: CLEAN'}));`);
-  const env = { ...isolatedEnv(home), CODEX_HOME: '', GSTACK_HOME: path.join(home, '.gstack'),
+  const env = { ...isolatedEnv(home), CODEX_HOME: '', GSTACK_OFFLINE: '', GSTACK_HOME: path.join(home, '.gstack'),
     GSTACK_ROOT: '', GSTACK_BIN: '', GSTACK_ACTIVE_HOST: 'codex', CODEX_THREAD_ID: 'fixture', CODEX_SANDBOX: '', CLAUDECODE: '',
     GSTACK_CLAUDE_BIN: process.execPath, GSTACK_CLAUDE_BIN_ARGS: JSON.stringify([fake]), FIXTURE_CAPTURE: capture };
   const install = (destination: string) => {
@@ -208,14 +198,14 @@ function fixture() {
 }
 
 describe('outside reviewer runtime discovery in fresh shells', () => {
-  test('a repo-local installation resolves before any preamble exports exist', () => {
+  test('a global installation wins over a repo-local one before any preamble exports exist', () => {
     const f = fixture();
     f.install(f.local);
     f.install(f.global);
     const result = f.preflight();
     expect(result.status).toBe(0);
     expect(result.stdout).toContain('CODEX_MODE: ready');
-    expect(result.stdout).toContain(`RESOLVED_ROOT: ${f.local}`);
+    expect(result.stdout).toContain(`RESOLVED_ROOT: ${f.global}`);
     expect(result.stderr).toBe('');
     // The availability probe resolves a CLI; it must not dispatch a review.
     expect(fs.existsSync(f.capture)).toBe(false);
@@ -278,32 +268,4 @@ describe('outside reviewer runtime discovery in fresh shells', () => {
     expect(JSON.parse(fs.readFileSync(f.capture, 'utf8')).prompt).toBe(fs.readFileSync(prompt, 'utf8'));
     expect(fs.existsSync(path.join(f.repo, 'NEVER'))).toBe(false);
   });
-});
-
-// Value: protects=the adversarial DIFF_SIZE sums insertions+deletions across files and ignores binary rows;
-//   fails_when=the numstat/awk sum reads the wrong field or a binary "-" row breaks it; why_new=no test ran the
-//   size block; seam=none; no_claim=the size thresholds that consume DIFF_SIZE
-test('adversarial DIFF_SIZE counts changed lines from numstat', () => {
-  const ctx: TemplateContext = { host: 'claude', skillName: 'ship', tmplPath: 'ship/SKILL.md.tmpl', paths: HOST_PATHS.claude };
-  const fence = generateAdversarialStep(ctx).match(/```bash\n(DIFF_BASE=[\s\S]*?)\n```/);
-  expect(fence).not.toBeNull();
-  const repo = fs.mkdtempSync(path.join(TEMP, 'diff-size-'));
-  const git = (...args: string[]) => {
-    const r = spawnSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { cwd: repo, encoding: 'utf8', timeout: 30_000 });
-    expect(r.status).toBe(0);
-  };
-  git('init', '-q', '-b', 'main');
-  fs.writeFileSync(path.join(repo, 'a.txt'), 'one\ntwo\n');
-  git('add', '-A');
-  git('commit', '-qm', 'base');
-  git('update-ref', 'refs/remotes/origin/main', 'HEAD');
-  git('checkout', '-q', '-b', 'feature');
-  fs.writeFileSync(path.join(repo, 'a.txt'), 'one\nTWO\n');            // 1 insertion + 1 deletion
-  fs.writeFileSync(path.join(repo, 'b.txt'), 'x\ny\nz\n');              // 3 insertions
-  fs.writeFileSync(path.join(repo, 'c.bin'), Buffer.from([0, 1, 2, 0])); // binary: "-\t-" in numstat
-  git('add', '-A');
-  git('commit', '-qm', 'change');
-  const r = spawnSync('bash', ['-c', fence![1].replaceAll('<base>', 'main')], { cwd: repo, encoding: 'utf8', timeout: 30_000 });
-  expect(r.stderr).toBe('');
-  expect(r.stdout.trim()).toBe('DIFF_SIZE: 5');
 });

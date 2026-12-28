@@ -1,4 +1,4 @@
-#!/usr/bin/env -S bun --no-env-file --config=/dev/null
+#!/usr/bin/env -S bun --no-env-file --config=/dev/null --tsconfig-override=/dev/null
 /**
  * PostToolUse hook for AskUserQuestion — runtime reliability layer for the
  * AUQ-failure prose fallback (OV3:B).
@@ -55,16 +55,22 @@ function readStdin(): Promise<string> {
   });
 }
 
+function writeStdout(text: string): Promise<void> {
+  return new Promise((resolve) => {
+    process.stdout.write(text, () => resolve());
+  });
+}
+
 /** No-op output — let the tool result stand untouched. */
-function defer(): void {
-  process.stdout.write(
+async function defer(): Promise<never> {
+  await writeStdout(
     JSON.stringify({ hookSpecificOutput: { hookEventName: 'PostToolUse' } }),
   );
   process.exit(0);
 }
 
-function inject(additionalContext: string): void {
-  process.stdout.write(
+async function inject(additionalContext: string): Promise<never> {
+  await writeStdout(
     JSON.stringify({
       hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext },
     }),
@@ -154,7 +160,7 @@ export function directiveFor(kind: SessionKind): string {
         'a destructive or irreversible option, or an approval gate is appended with kind "approval" and status ' +
         '"pending" — never chosen, never approved — and the skill ends at its next gate. Only /autoplan and ' +
         '/eval-plan print `GSTACK_RESULT: skill=<name> status=gate_pending run=<dir>` there, and /ship prints its ' +
-        'own line at Step 22 (`gstack-ship-receipt result`); every other skill prints no GSTACK_RESULT line of its own ' +
+        'own line at Step 22; every other skill prints no GSTACK_RESULT line of its own ' +
         '(only a refused install check prints `status=refused run=-` for any skill), so do not invent one ' +
         '(docs/unattended.md names each skill\'s record).'
       );
@@ -188,31 +194,33 @@ export function directiveFor(kind: SessionKind): string {
 
 async function main(): Promise<void> {
   const raw = await readStdin();
-  if (!raw.trim()) return defer();
+  if (!raw.trim()) return await defer();
 
   let stdin: HookStdin;
   try {
     stdin = JSON.parse(raw);
   } catch (e) {
     logHookError(`stdin parse failed: ${(e as Error).message}`);
-    return defer();
+    return await defer();
   }
 
   const toolName = stdin.tool_name || '';
   if (toolName !== 'AskUserQuestion' && !/^mcp__.+__AskUserQuestion$/.test(toolName)) {
-    return defer();
+    return await defer();
   }
 
-  if (!isErrorResponse(stdin.tool_response)) return defer();
+  if (!isErrorResponse(stdin.tool_response)) return await defer();
 
-  inject(directiveFor(sessionKind(stdin.cwd)));
+  await inject(directiveFor(sessionKind(stdin.cwd)));
 }
 
 // Only run the stdin→stdout pipeline when executed as a hook, not when imported
 // by the unit test (which exercises the exported pure functions).
 if (import.meta.main) {
-  main().catch((e) => {
+  try {
+    await main();
+  } catch (e) {
     logHookError(`main crash: ${(e as Error).message}`);
-    defer();
-  });
+    await defer();
+  }
 }

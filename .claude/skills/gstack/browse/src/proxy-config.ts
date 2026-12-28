@@ -176,6 +176,9 @@ export function computeConfigHash(opts: {
   noProxyRules?: string | null;
   /** explicitDirect(): BROWSE_PROXY_URL=direct where it bypasses the system proxy settings. */
   explicitDirect?: boolean;
+  /** Public-only mode (#4812) and its trusted HTTP(S) upstream; hashed only when on, so other hashes are unchanged. */
+  publicOnly?: boolean;
+  trustedUpstream?: boolean;
 }): string {
   const proxyKey = canonicalizeProxyUrl(opts.proxyUrl);
   const input = JSON.stringify({
@@ -183,6 +186,7 @@ export function computeConfigHash(opts: {
     headed: opts.headed,
     ...(proxyKey && opts.noProxyRules ? { noProxy: opts.noProxyRules } : {}),
     ...(!proxyKey && opts.explicitDirect ? { direct: true } : {}),
+    ...(opts.publicOnly ? { publicOnly: opts.trustedUpstream ? 'trusted-upstream' : true } : {}),
   });
   return createHash('sha256').update(input).digest('hex').slice(0, 16);
 }
@@ -353,7 +357,7 @@ const LEADING_SCHEME_RE = /^(?:https?|socks5h?):/i;
  * --proxy and BROWSE_PROXY_URL are explicit browse settings and still fail
  * closed, scheme required.
  */
-export function resolveProxy(flagUrl: string | null, env: NodeJS.ProcessEnv): ResolvedProxy {
+export function resolveProxy(flagUrl: string | null, env: NodeJS.ProcessEnv, publicOnly = false, platform: NodeJS.Platform = process.platform): ResolvedProxy {
   const direct = (warning: string | null = null): ResolvedProxy => ({ url: null, source: null, noProxyRules: null, bypass: null, warning });
   let source: string;
   let raw: string;
@@ -371,7 +375,9 @@ export function resolveProxy(flagUrl: string | null, env: NodeJS.ProcessEnv): Re
       parseProxyConfig({ proxyUrl: raw });
     } catch (err) {
       if (!(err instanceof ProxyConfigError)) throw err;
-      return direct(`${source} is not a proxy URL browse can use (${err.message}; ${err.hint}), so browse connects directly. ` +
+      // Public-only: Chromium goes through browse's own guard, which connects directly.
+      const route = publicOnly || forcesDirect(env, platform) ? 'browse connects directly' : 'browse sets no proxy, but the system proxy settings can still apply';
+      return direct(`${source} is not a proxy URL browse can use (${err.message}; ${err.hint}), so ${route}. ` +
         `fix: export ${source}=http://host:port (or socks5://), or set BROWSE_PROXY_URL=direct to silence this (on macOS and Windows that also makes Chromium bypass the system proxy settings). see ${PROXY_TROUBLESHOOTING}`);
     }
   }
@@ -380,6 +386,8 @@ export function resolveProxy(flagUrl: string | null, env: NodeJS.ProcessEnv): Re
   if (url.protocol === 'socks5h:') url.protocol = 'socks5:';
   url.username = parsed.userId ? encodeURIComponent(parsed.userId) : '';
   url.password = parsed.password ? encodeURIComponent(parsed.password) : '';
+  // Public-only (#4812): nothing may skip the proxy, so NO_PROXY and loopback stay off the bypass list.
+  if (publicOnly) return { url: url.toString(), source, noProxyRules: null, bypass: null, warning: null };
   const rules = noProxyToChromiumRules(env.NO_PROXY || env.no_proxy);
   return {
     url: url.toString(),

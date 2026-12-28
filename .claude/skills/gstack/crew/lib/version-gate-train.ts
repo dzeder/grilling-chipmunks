@@ -19,7 +19,7 @@ import { isUnavailable, loadPolicyFromBase, matchesAny } from '../../lib/ship-po
 
 export type TrainHead =
   | { kind: 'off' }
-  | { kind: 'unstamped'; fragments?: number; entry?: 'fragment' | 'unreleased' | 'none-bot' | 'kept' }
+  | { kind: 'unstamped'; fragments?: number; entry?: 'fragment' | 'unreleased' | 'none-bot' | 'tests-only' | 'kept' }
   | { kind: 'stamped'; expected: string; fragments?: boolean }
   | { kind: 'release'; version: string; fragments: number }
   | { kind: 'invalid'; reason: string };
@@ -112,7 +112,7 @@ function classify(o: { repoRoot: string; baseRef: string; head: string; author?:
   const npmVersion = (rev: string) => { const text = show(rev, 'package.json'); try { return JSON.parse(text ?? '{}').version ?? null; } catch { return null; } };
   if (policy.bump === 'never') return show(mergeBase, 'VERSION') === show(o.head, 'VERSION') && npmVersion(mergeBase) === npmVersion(o.head) ? { kind: 'unstamped', entry: 'kept' } : { kind: 'off' };
   const diff = git(o.repoRoot, ['diff', '--no-renames', '--name-only', mergeBase, o.head]);
-  if (diff === null) return { kind: 'invalid', reason: `cannot list the files ${o.head} changes since its merge base ${mergeBase.slice(0, 12)}. Fix: see docs/troubleshooting.md#history-read-failed (HISTORY_READ_FAILED)` };
+  if (diff === null) return { kind: 'invalid', reason: `cannot list the files ${o.head} changes since its merge base ${mergeBase.slice(0, 12)}. Fix: see crew/docs/troubleshooting.md#history-read-failed (HISTORY_READ_FAILED)` };
   const changed = diff.split('\n').filter(Boolean);
   const releaseOutputs: string[] = Array.isArray(policy.release_outputs) ? policy.release_outputs : [];
   // touched: what marks the head as stamped (the labels only feed the length check below)
@@ -167,5 +167,7 @@ function classify(o: { repoRoot: string; baseRef: string; head: string; author?:
   if (frags.fragments.length) return { kind: 'unstamped', fragments: frags.fragments.length, entry: 'fragment' };
   if (unreleased.length) return { kind: 'unstamped', fragments: 0, entry: 'unreleased' };
   if (/\[bot\]$/.test(o.author ?? '')) return { kind: 'unstamped', fragments: 0, entry: 'none-bot' };
+  // Nothing in it reaches a user, so there is nothing to announce, and a fix to a broken test needs no new version to release.
+  if (changed.length && changed.every(f => /(?:^|\/)test\//.test(f))) return { kind: 'unstamped', fragments: 0, entry: 'tests-only' };
   return { kind: 'invalid', reason: `add a CHANGELOG fragment: ${fragDir.replace(/\/+$/, '')}/<slug>.md with the entry text (the merge step folds it under the version it allocates)` };
 }

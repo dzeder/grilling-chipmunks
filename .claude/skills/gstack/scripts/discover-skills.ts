@@ -15,10 +15,15 @@ const SKIP = new Set(['node_modules', '.git', 'dist']);
  * install's gstack-owned entry. investigate was cut after a no-gain eval and
  * its source is gone (GST-1717). verify is now build-check (#4593): the old
  * name hid Claude Code's built-in /verify, so an upgrade removes gstack's old
- * entry and leaves a user's own verify skill. setup and gstack-relink read the same list
- * from GSTACK_RETIRED_SKILLS in bin/gstack-install-registry.sh.
+ * entry and leaves a user's own verify skill. cso was cut after a plain security
+ * audit request found more than it did (GST-3920), and its source is gone.
+ * qa and qa-only were cut after plain Claude Code found as many bugs for the same
+ * money (GSTA-1738), and their source is gone. design-review was cut after pages
+ * came out worse with it than without (GSTA-1745), and its source is gone. setup
+ * and gstack-relink read the same list from GSTACK_RETIRED_SKILLS in
+ * bin/gstack-install-registry.sh.
  */
-export const RETIRED_SKILLS = ['investigate', 'verify'];
+export const RETIRED_SKILLS = ['investigate', 'verify', 'cso', 'qa', 'qa-only', 'design-review'];
 
 /**
  * Old skill name → new name. A user's disabled_skills entry under the old name
@@ -28,13 +33,12 @@ export const RETIRED_SKILLS = ['investigate', 'verify'];
 export const RENAMED_SKILLS: Readonly<Record<string, string>> = { verify: 'build-check' };
 
 /**
- * Review skills /autoplan reads as a phase methodology from its own directory
- * on external hosts: each renders a second time beside gstack-autoplan/SKILL.md
- * as <name>.md, so /autoplan's phase does not depend on the standalone skill
- * staying installed (GST-1698; the standalone /plan-eng-review returned in
- * GST-2726).
+ * Skills that install as gstack-<folder> in both prefix modes, because a host
+ * keeps the plain name for a built-in: Claude Code's own /ship hides a user
+ * skill named ship (#4775). The folder and the internal id stay ship. Same
+ * list as GSTACK_PREFIXED_SKILLS in bin/gstack-install-registry.sh.
  */
-export const AUTOPLAN_SIBLING_METHODOLOGIES = ['plan-eng-review'];
+export const PREFIXED_SKILLS = ['ship'];
 
 /**
  * The gstack-on-Capy skills (crew/README.md): registered only on a Capy

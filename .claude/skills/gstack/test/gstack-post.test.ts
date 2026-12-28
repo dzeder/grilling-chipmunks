@@ -11,12 +11,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { EXIT, attributionCallout, mergeBodySections, runPost, type PostEnv } from "../lib/gstack-post";
-import { extractReceipt, orderReceipt, placeReceipt, receiptRuns, receiptSummaryLine } from "../lib/ship-receipt";
-import { runReceiptFields, type RunEvidence } from "../lib/run-evidence";
+import { extractReceipt, placeReceipt, receiptRuns } from "../lib/ship-receipt";
 import type { ShipReceipt } from "../lib/headless-artifacts";
 import { foldSections, unfoldSections } from "../lib/pr-body-shape";
 import { buildRow, renderRecord, type ApprovalRow, type StoreLocation } from "../lib/approval-record";
-import { reviewRoundGrantRow } from "../lib/review-round-grant";
+
+const orderReceipt = (receipt: Partial<ShipReceipt>): ShipReceipt => receipt as ShipReceipt;
 
 interface Call { cmd: string; args: string[]; input?: string }
 
@@ -25,6 +25,7 @@ function fakeEnv(opts: {
   files?: Record<string, string>;
   visibility?: string;
   email?: string;
+  hostEnv?: NodeJS.ProcessEnv;
   /** The repository root `git rev-parse --show-toplevel` reports; VERSION and CHANGELOG.md are read from `files` under it. */
   root?: string;
   respond?: (c: Call) => { status: number; stdout?: string; stderr?: string } | undefined;
@@ -55,6 +56,7 @@ function fakeEnv(opts: {
       if (!(p in f)) throw new Error("ENOENT");
       return f[p]!;
     },
+    hostEnv: opts.hostEnv ?? {},
     out: t => { out.push(t); },
     err: t => { err.push(t); },
   };
@@ -130,6 +132,13 @@ describe("gstack-post owns the redaction scan", () => {
     const g = fakeEnv({ files: { "/b": `see key ${AWS}\n` } });
     expect(run(["pr-comment", "1", "--body-file", "/b", "--confirm", "0".repeat(24)], g)).toBe(EXIT.refused);
     expect([...f.posts(), ...g.posts()]).toEqual([]);
+  });
+
+  test("a new issue holding an email, a phone number or confidential wording is not filed until the user confirms", () => {
+    const f = fakeEnv({ files: { "/t": "Export job", "/b": "Ping jane.roe@acme-corp.io, phone +14155552671\nCONFIDENTIAL: ships in Q4.\n" }, visibility: "public" });
+    expect(run(["issue-create", "--title-file", "/t", "--body-file", "/b"], f)).toBe(EXIT.confirm);
+    for (const rule of ["pii.email", "pii.phone.e164", "legal.nda_marker"]) expect(f.stdout()).toContain(`RULE: ${rule} LINE:`);
+    expect(f.posts()).toEqual([]);
   });
 
   test("MEDIUM posts nothing until the caller confirms with the token for those bytes", () => {
@@ -357,62 +366,6 @@ describe("gstack-post owns the redaction scan", () => {
     }
   });
 
-  // Value: protects=/ship's own receipt posts through pr-body without a pii.phone.e164 confirmation (gstack#4480): the writer-rendered block's
-  //   run field holding a gstack-skill-start session id (<pid>-<epoch>-<8 hex>), its pregate and requires_remote values naming all-digit 12-hex
-  //   shas, and the SHIP_RECEIPT:, CI_CARRY:, PREGATE: and READY_RECEIPT: lines the writers print (heads=, carried_from=, base_red=,
-  //   ci_carried=<lane>:<run>/<attempt>), while a phone number in prose, in a non-receipt code block, in another field, in a field holding another
-  //   shape, on a line without a receipt prefix or in a hand-written block still needs one; fails_when=every /ship body post with a 7-digit pid or
-  //   an all-digit head prefix needs --confirm, or the exemption reaches past those exact values; why_new=the GST-2047 test covers only run-id
-  //   fields, and the receipt lines' sha fields after heads=, carried_from= and base_red= were never allowlisted; seam=fake run; no_claim=real gh
-  test("a ship receipt's session id, its sha fields and the receipt lines /ship prints are not phone numbers; a phone number anywhere else still is", () => {
-    const HEAD = "2294465066182c2f99d64ba0016213463aaa0c14";
-    const carry = "remote-gate tree=704992822996 tests=37713 skipped=105 " + runReceiptFields([{ run_id: 44231639842, run_attempt: 1, profile: "ci-reuse/free-tests", head_sha: HEAD } as RunEvidence], new Date("2026-11-18T03:48:28.588Z"));
-    const receipt = (extra: Partial<ShipReceipt> = {}) => orderReceipt({
-      schema_version: 1, pr: 4480, head: HEAD, base: "main", run: "1234567-1794900000-0a1b2c3d",
-      pregate: "requires-remote cleared @704992822996 (8 checks, current for 229446506618)",
-      requires_remote: [`pregate.json/remote_gate: ${carry}`],
-      ci_carried: [{ lane: "free-tests", run: 44231639842, attempt: 1, tree: "704992822996ab" }],
-      ...extra,
-    });
-    const summary = receiptSummaryLine({ ...receipt(), predecessor: "381726354901aa", carry: { from: "381726354901ffee" }, base_red: { base: "381726354901ffee" }, ci_carried: [{ lane: "free-tests", run: 44231639842, attempt: 1, tree: "t" }, { lane: "windows-smoke", run: 44231645300, attempt: 2, tree: "t" }] } as ShipReceipt);
-    const lines = [summary, `CI_CARRY: accepted ${carry}`, `- CI_CARRY: cleared pregate.json/remote_gate ${carry}`, "PREGATE: requires-remote tree=704992822996 head=229446506618 checks=8 of 8", "READY_RECEIPT: .gstack/ready/acme-widget/4480-229446506618.json (ok)"];
-    expect(summary).toContain("carried_from=381726354901 ci_carried=free-tests:44231639842/1,windows-smoke:44231645300/2 base_red=381726354901");
-    const body = (r: ShipReceipt, prose = "Narrows one false positive.") => placeReceipt(`## What changed\n\n${prose}\n`, r);
-    const post = (text: string) => {
-      const f = fakeEnv({ files: { "/b": text }, visibility: "public" });
-      return { code: run(["pr-body", "4480", "--replace", "--body-file", "/b"], f), phones: f.stdout().split("\n").filter(l => l.startsWith("RULE: pii.phone.e164 ")), f };
-    };
-    const lineOf = (text: string, needle: string) => text.split("\n").findIndex(l => l.includes(needle)) + 1;
-
-    for (const text of [body(receipt()), body(receipt(), lines.join("\n"))]) {
-      expect(extractReceipt(text)).toMatchObject({ found: true, errors: [] });
-      const { code, phones, f } = post(text);
-      expect([phones, code]).toEqual([[], EXIT.posted]);
-      expect(f.posts()).toHaveLength(1);
-    }
-
-    const holds: Array<[string, string, string]> = [
-      ["E.164 in prose", body(receipt(), "Call +14155552671 for the on-call."), "+14155552671"],
-      ["a session id in a json code block", body(receipt(), '```json\n{ "run": "1234567-1794900000-0a1b2c3d" }\n```'), '{ "run": "1234567'],
-      ["a number in a plain code block", body(receipt(), "```\ncall 14155552671\n```"), "call 14155552671"],
-      ["heads= on a line without a receipt prefix", body(receipt(), "heads=229446506618 ran"), "heads=229446506618"],
-      ["a phone on a receipt line", body(receipt(), "CI_CARRY: none (call +1 415 555 0123)"), "CI_CARRY: none"],
-      ["a 10-digit ci_carried run on a receipt line", body(receipt(), "SHIP_RECEIPT: pr=4480 ci_carried=free-tests:4155552671/1"), "SHIP_RECEIPT: pr=4480 ci_carried"],
-      ["a receipt line inside a plain code block", body(receipt(), "```text\nSHIP_RECEIPT: pr=4480 ci_carried=phone:14155552671/1\n```"), "SHIP_RECEIPT: pr=4480 ci_carried=phone"],
-      ["a receipt line inside a tilde code block", body(receipt(), "~~~\nCI_CARRY: accepted heads=229446506618\n~~~"), "CI_CARRY: accepted heads"],
-      ["a session id in the thread field", body(receipt({ thread: "1234567-1794900000-0a1b2c3d" })), '"thread": "1234567'],
-      ["a phone in the run field", body(receipt({ run: "+14155552671" })), '"run": "+14155552671"'],
-      ["a session id without its random suffix", body(receipt({ run: "1234567-1794900000" })), '"run": "1234567-1794900000"'],
-      ["a phone in the pregate field", body(receipt({ pregate: "requires-remote cleared, call 415-555-0100" })), "call 415-555-0100"],
-    ];
-    holds.push(["hand-written one-line block", "## What changed\n\nOne fix.\n\n```gstack-ship-receipt\n" + JSON.stringify(receipt({ pregate: undefined, requires_remote: undefined, ci_carried: undefined })) + "\n```\n", '"run":"1234567']);
-    for (const [name, text, needle] of holds) {
-      const { code, phones, f } = post(text);
-      expect([name, phones, code]).toEqual([name, [`RULE: pii.phone.e164 LINE: ${lineOf(foldSections(text), needle)} PART: body`], EXIT.confirm]);
-      expect(f.posts()).toEqual([]);
-    }
-  });
-
   // Value: protects=a gstack-receipt-runs block's session ids (/ship's earlier runs) post through pr-comment and pr-body without a pii.phone.e164
   //   confirmation (gstack#4725), while a phone number in another field of the same line, a phone number, a truncated id or a session id under
   //   another key, a non-canonical line, a line whose head is missing or not a 40-hex sha, an unclosed block and the same id in prose still need
@@ -460,15 +413,51 @@ describe("gstack-post owns the redaction scan", () => {
     }
   });
 
+  // Value: protects=a /ship session id that also reads as a Luhn-valid card number (about 1 in 10) posts without a pii.cc confirmation when it is
+  //   the run of a runs-block line or of the ship receipt (gstack#4725, gstack#4480), while a card number in another field of the same line, a card
+  //   number as the run, and the same id in prose or in a json block still need one; fails_when=about one /ship body in ten still gets a false
+  //   MEDIUM hold, or the card exemption reaches past the exact run value; why_new=the runs-block and #4480 tests cover pii.phone.e164 only;
+  //   seam=fake gh; no_claim=real gh
+  test("a session id that reads as a card number is skipped only as the run of a runs line or the receipt", () => {
+    const HEAD_A = "abc123abc123abc123abc123abc123abc123abcd";
+    const CARD_RUN = "4242405-1795338725-c32255b8";
+    const DIGIT_RUN = "99999-1795338725-12345678";
+    const post = (args: string[], text: string) => {
+      const f = fakeEnv({ files: { "/b": text }, visibility: "public" });
+      return { code: run([...args, "--body-file", "/b"], f), cards: () => f.stdout().split("\n").filter(l => l.startsWith("RULE: pii.cc ")), f };
+    };
+    const runsBlock = (...lines: string[]) => `Body.\n\n\`\`\`gstack-receipt-runs\n${lines.join("\n")}\n\`\`\`\n`;
+    const receiptBody = (runId: string) => placeReceipt("## What changed\n\nOne fix.\n", orderReceipt({ schema_version: 1, pr: 4725, head: HEAD_A, base: "main", version: "1.0.0.0", run: runId }));
+
+    for (const text of [runsBlock(JSON.stringify({ head: HEAD_A, run: CARD_RUN }), JSON.stringify({ head: HEAD_A, run: DIGIT_RUN, mark: "stop" })), receiptBody(CARD_RUN), receiptBody(DIGIT_RUN)]) {
+      const p = post(["pr-body", "4725", "--replace"], text);
+      expect([p.cards(), p.code, p.f.posts().length]).toEqual([[], EXIT.posted, 1]);
+    }
+
+    const holds: Array<[string, string, string]> = [
+      ["a card number in reason on a line with a valid run", runsBlock(JSON.stringify({ head: HEAD_A, run: CARD_RUN, mark: "abandoned", by: "ops", reason: "card 4111111111111111" })), "card 4111111111111111"],
+      ["a card number as a runs line's run", runsBlock(JSON.stringify({ head: HEAD_A, run: "4111111111111111" })), '"4111111111111111"'],
+      ["a spaced card number as a runs line's run", runsBlock(JSON.stringify({ head: HEAD_A, run: "4111 1111 1111 1111" })), '"4111 1111'],
+      ["a card number as the receipt's run", receiptBody("4111111111111111"), '"run": "4111111111111111"'],
+      ["the session id in prose after the block", runsBlock(JSON.stringify({ head: HEAD_A, run: DIGIT_RUN })) + `\nRun ${CARD_RUN} failed.\n`, `Run ${CARD_RUN}`],
+      ["the session id in a json block", `Body.\n\n\`\`\`json\n${JSON.stringify({ head: HEAD_A, run: CARD_RUN })}\n\`\`\`\n`, CARD_RUN],
+    ];
+    for (const [name, text, needle] of holds) {
+      const p = post(["pr-comment", "1"], text);
+      const line = text.split("\n").findIndex(l => l.includes(needle)) + 1;
+      expect([name, [...new Set(p.cards())], p.code, p.f.posts()]).toEqual([name, [`RULE: pii.cc LINE: ${line} PART: body`], EXIT.confirm, []]);
+    }
+  });
+
   // Value: protects=a private PR's Approvals table (renderRecord, full mode) posts through pr-body without a pii.phone.e164 confirmation when a
-  //   fix-check grant row's Covers cell names a run id like 507-7192673 (GST-3246, trail-read row 8), while the same digits in that row's
+  //   fix-check grant row recorded before GST-3562 part 4 (an old row still renders) has a Covers cell naming a run id like 507-7192673 (GST-3246, trail-read row 8), while the same digits in that row's
   //   Asked or Exact words cell, in prose, or in a table no Source footer closes still need one; fails_when=every private /ship body with such a
   //   grant needs --confirm, or the exemption reaches past the stop= token of a renderer-shaped table; seam=fake run; no_claim=real gh
   test("a fix-check grant's run id in a rendered Approvals table is no phone number; the same digits anywhere else still are", () => {
     const HEAD = "2294465066182c2f99d64ba0016213463aaa0c14";
     const loc: StoreLocation = { file: "/x", branch: "fix-undo-line", slug: "acme-widget", ephemeral: false };
     const grant = (reason: string, words = "one fix round") => {
-      const row = buildRow({ ...reviewRoundGrantRow(HEAD, 507, "fix-check", reason, { run: "507-7192673", findings: ["p2/outside-voice#3"] }), words, by: "GStack Minder (GSTA-36)" }, loc.branch);
+      const row = buildRow({ scope: `review_round_grant ${HEAD} pr=507 kind=fix-check stop=507-7192673 findings=p2/outside-voice#3`, ask: `review_round_grant fix-check at ${HEAD} for pr 507: ${reason}`, words, by: "GStack Minder (GSTA-36)" }, loc.branch);
       if ("code" in row) throw new Error(row.message);
       return row;
     };
@@ -1039,6 +1028,15 @@ describe("gstack-post keeps the Agent notes section last", () => {
     expect(first.body.replace(RUNS_AAAA, "")).toBe(composed("bbbb", ex));
   });
 
+  test("notes that bring no receipt and no runs block keep the ones on the pull request, so an owner's earlier stop stays readable", () => {
+    const stop = "```gstack-receipt-runs\n" + JSON.stringify({ head: "aaaa", mark: "stop", reason: "owner said wait" }) + "\n```";
+    const next = "Opening sentence.\n\n## Summary\n\nnew\n\n" + NOTES("Gate edits: none detected");
+    const m = mergeBodySections("Opening sentence.\n\n## Summary\n\nold\n\n" + NOTES(stop), next);
+    expect(receiptRuns(m.body).map(r => r.reason)).toEqual(["owner said wait"]);
+    expect(m.body.trimEnd().endsWith("</details>")).toBe(true);
+    expect(mergeBodySections(m.body, next).body).toBe(m.body);
+  });
+
   // Value: protects=a partial post keeps the current notes and they stay last, above a Capy badge that ends the body; fails_when=a new section is
   // appended after the notes or the badge moves above them; why_new=the notes section is new; seam=none; no_claim=the gh round trip
   test("a partial post appends new sections above the kept notes, and a trailing Capy badge stays after them", () => {
@@ -1091,7 +1089,7 @@ describe("gstack-post keeps the Agent notes section last", () => {
   });
 });
 
-describe("gstack-post refuses a title that is not in plain words (exit 4)", () => {
+describe("gstack-post warns about a title that is not in plain words", () => {
   const repoWith = (policy: string | null) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "gstack-post-plain-"));
     if (policy !== null) { fs.mkdirSync(path.join(root, ".gstack")); fs.writeFileSync(path.join(root, ".gstack", "plain-titles.json"), policy); }
@@ -1099,25 +1097,30 @@ describe("gstack-post refuses a title that is not in plain words (exit 4)", () =
   };
   const POLICY = JSON.stringify({ codes: ["\\bGST-\\d+\\b"], terms: ["pregate"], allow: [], since: "2026-11-08", exempt_branch_prefixes: [] });
 
-  // Value: protects=pr-title and pr-create post nothing (no title edit, no PR, no body) when the repository's plain-title policy refuses the title,
-  // print the PLAIN_TITLE lines and exit 4; a plain title with one trailing code posts; fails_when=the check runs after a post or not at all;
-  // why_new=R76 adds the check; seam=a real policy file under the fake root; no_claim=real gh
-  test("a refused title posts nothing, prints PLAIN_TITLE lines and exits 4; a plain title posts", () => {
+  // Value: protects=pr-title and pr-create print the PLAIN_TITLE lines for a title the policy names and still post it, and a secret beside the
+  // wording still posts nothing with both shown; fails_when=wording stops a post, prints nothing, or lets the scan be skipped;
+  // why_new=wording is reversible, a leaked secret is not; seam=a real policy file under the fake root; no_claim=real gh
+  test("a title in project words warns and posts; the same title with a secret is refused with both shown", () => {
     const root = repoWith(POLICY);
     try {
       const bad = fakeEnv({ root, files: { "/t": "Make the pregate quieter\n", "/b": "Body.\n" } });
-      expect(run(["pr-title", "7", "--title-file", "/t"], bad)).toBe(EXIT.plainTitle);
-      expect(EXIT.plainTitle).toBe(4);
-      expect(bad.posts()).toEqual([]);
-      expect(bad.stdout()).toContain('PLAIN_TITLE: PLAIN_TITLE_REFUSED term "pregate"');
-      expect(bad.stdout()).toContain("PLAIN_TITLE: refused=1\n");
-      expect(bad.stderr()).toContain("nothing was posted");
+      expect(run(["pr-title", "7", "--title-file", "/t"], bad)).toBe(EXIT.posted);
+      expect(bad.posts()).toHaveLength(1);
+      expect(bad.stdout()).toMatch(/PLAIN_TITLE: PLAIN_TITLE_REFUSED term "pregate" .*\(warning only\)\n/);
+      expect(bad.stdout()).toContain("PLAIN_TITLE: warned=1\n");
+      const leak = fakeEnv({ root, files: { "/t": "Make the pregate quieter", "/b": `Key ${"AKIA" + "1234567890ABCDEF"}\n` } });
+      expect(run(["pr-create", "--base", "main", "--title-file", "/t", "--body-file", "/b"], leak)).toBe(EXIT.refused);
+      expect(leak.posts()).toEqual([]);
+      expect(leak.stdout()).toContain("PLAIN_TITLE: warned=1\n");
+      expect(leak.stdout()).toContain("HIGH RULE: aws.access_key LINE: 1 PART: body");
       const create = fakeEnv({ root, files: { "/t": "Fix GST-1713 retries", "/b": "Body.\n" } });
-      expect(run(["pr-create", "--base", "main", "--title-file", "/t", "--body-file", "/b"], create)).toBe(EXIT.plainTitle);
-      expect(create.calls.filter(c => c.cmd === "gh" || c.cmd === "glab")).toEqual([]);
+      expect(run(["pr-create", "--base", "main", "--title-file", "/t", "--body-file", "/b"], create)).toBe(EXIT.posted);
+      expect(create.posts()).toHaveLength(1);
+      expect(create.stdout()).toContain("PLAIN_TITLE: warned=1\n");
       const good = fakeEnv({ root, files: { "/t": "Stop gstack from hitting GitHub's rate limit (GST-1713)", "/b": "Body.\n" } });
       expect(run(["pr-create", "--base", "main", "--title-file", "/t", "--body-file", "/b"], good)).toBe(EXIT.posted);
       expect(good.posts()).toHaveLength(1);
+      expect(good.stdout()).not.toContain("PLAIN_TITLE");
       const comment = fakeEnv({ root, files: { "/b": "The pregate passed.\n" } });
       expect(run(["pr-comment", "7", "--body-file", "/b"], comment)).toBe(EXIT.posted);
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
@@ -1132,7 +1135,8 @@ describe("gstack-post refuses a title that is not in plain words (exit 4)", () =
       const f = fakeEnv({ root: none, files: { "/t": "Make the pregate quieter" } });
       expect(run(["pr-title", "7", "--title-file", "/t"], f)).toBe(EXIT.posted);
       const g = fakeEnv({ root: broken, files: { "/t": "Make the pregate quieter" } });
-      expect(run(["pr-title", "7", "--title-file", "/t"], g)).toBe(EXIT.plainTitle);
+      expect(run(["pr-title", "7", "--title-file", "/t"], g)).toBe(EXIT.policyInvalid);
+      expect(EXIT.policyInvalid).toBe(4);
       expect(g.posts()).toEqual([]);
       expect(g.stderr()).toContain("(PLAIN_POLICY_INVALID); nothing was posted");
     } finally { fs.rmSync(none, { recursive: true, force: true }); fs.rmSync(broken, { recursive: true, force: true }); }
@@ -1153,12 +1157,12 @@ describe("gstack-post refuses a title that is not in plain words (exit 4)", () =
   test("the help names exit 4", () => {
     const f = fakeEnv();
     expect(run(["--help"], f)).toBe(EXIT.posted);
-    expect(f.stdout()).toContain("4 the title is not plain words");
+    expect(f.stdout()).toContain("4 the plain-title policy is invalid");
   });
 });
 
 
-describe("gstack-post refuses a PR body that breaks the plain shape (exit 4)", () => {
+describe("gstack-post warns about a PR body that breaks the plain shape", () => {
   const repoWith = (policy: string | null) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "gstack-post-body-"));
     if (policy !== null) { fs.mkdirSync(path.join(root, ".gstack")); fs.writeFileSync(path.join(root, ".gstack", "plain-titles.json"), policy); }
@@ -1169,23 +1173,23 @@ describe("gstack-post refuses a PR body that breaks the plain shape (exit 4)", (
   const LONG = "One.\n\nTwo.\n\nThree.\n\nFour, and the pregate said so.\n\n## Tests\n\n- one\n";
   const created = (at: string) => (c: Call) => (c.cmd === "gh" && c.args[1] === "view" && c.args.includes("createdAt") ? { status: 0, stdout: at + "\n" } : undefined);
 
-  // Value: protects=a body with more than three visible lines or a listed word above the Agent notes fold posts nothing under a policy,
-  // with title and body findings printed in one pass; fails_when=the body is checked after posting, unfolded, or not at all;
+  // Value: protects=a body with more than three visible lines or a listed word above the Agent notes fold warns and still posts under a policy,
+  // with title and body findings printed in one pass; fails_when=the body shape stops a post, is checked unfolded, or not at all;
   // why_new=R76 as amended 2026-11-15; seam=a real policy file under the fake root; no_claim=real gh
-  test("a body with four visible lines and a listed word posts nothing; title and body findings print in one pass", () => {
+  test("a body with four visible lines and a listed word warns and posts; title and body findings print in one pass", () => {
     const root = repoWith(POLICY);
     try {
       const f = fakeEnv({ root, files: { "/t": "Make the pregate quieter", "/b": LONG } });
-      expect(run(["pr-create", "--base", "main", "--title-file", "/t", "--body-file", "/b"], f)).toBe(EXIT.plainTitle);
-      expect(f.calls.filter(c => c.cmd === "gh" || c.cmd === "glab")).toEqual([]);
-      expect(f.stdout()).toContain("PLAIN_TITLE: refused=1\n");
+      expect(run(["pr-create", "--base", "main", "--title-file", "/t", "--body-file", "/b"], f)).toBe(EXIT.posted);
+      expect(f.posts()).toHaveLength(1);
+      expect(f.stdout()).toContain("PLAIN_TITLE: warned=1\n");
       expect(f.stdout()).toContain('PLAIN_BODY: PLAIN_BODY_REFUSED visible-lines "4 lines');
       expect(f.stdout()).toContain('PLAIN_BODY: PLAIN_BODY_REFUSED term "pregate"');
-      expect(f.stdout()).toContain("PLAIN_BODY: refused=2\n");
-      expect(f.stderr()).toContain("the body does not have the plain shape; nothing was posted");
+      expect(f.stdout()).toContain("PLAIN_BODY: warned=2\n");
       const edit = fakeEnv({ root, files: { "/b": LONG }, respond: created("2026-11-18T00:00:00Z") });
-      expect(run(["pr-body", "7", "--body-file", "/b", "--replace"], edit)).toBe(EXIT.plainTitle);
-      expect(edit.posts()).toEqual([]);
+      expect(run(["pr-body", "7", "--body-file", "/b", "--replace"], edit)).toBe(EXIT.posted);
+      expect(edit.posts()).toHaveLength(1);
+      expect(edit.stdout()).toContain("PLAIN_BODY: warned=2\n");
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 
@@ -1210,6 +1214,58 @@ describe("gstack-post refuses a PR body that breaks the plain shape (exit 4)", (
     } finally { fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(none, { recursive: true, force: true }); }
   });
 
+  // Value: protects=a heading the repository lists in unfolded_headings goes out open on create, fold and a by-section update
+  //   that replaces it, while sibling sections still fold; the keep-open marker keeps a heading open only where there is no
+  //   policy; fails_when=gstack-post folds a heading the repository's own CI check needs (qm#4062), or the marker gets past a
+  //   policy; why_new=GST-4201; seam=a real policy file and the fake gh pr view body; no_claim=real gh
+  test("a listed heading stays open on create, fold and update; the marker works only without a policy", () => {
+    const root = repoWith(JSON.stringify({ ...JSON.parse(POLICY), unfolded_headings: ["Wall of shame review report"] }));
+    const none = repoWith(null);
+    const report = (sha: string) => `## Wall of shame review report\n\nReviewed commit: \`${sha}\`\n`;
+    const open = (sha: string, log = "") => `What changed for a user.\n\n<details><summary>Tests</summary>\n\n- one\n\n</details>\n\n${report(sha)}${log}<!-- gstack-post: end-unfolded -->\n`;
+    const draft = "What changed for a user.\n\n## Tests\n\n- one\n\n" + report("aaaa");
+    try {
+      const create = fakeEnv({ root, files: { "/t": TITLE, "/b": draft } });
+      expect(run(["pr-create", "--base", "main", "--title-file", "/t", "--body-file", "/b"], create)).toBe(EXIT.posted);
+      expect(create.stdout()).not.toContain("PLAIN_BODY");
+      expect(JSON.stringify(create.posts())).toContain(JSON.stringify(open("aaaa")).slice(1, -1));
+      const fold = fakeEnv({ root, files: { "/b": draft } });
+      expect(run(["fold", "--body-file", "/b"], fold)).toBe(EXIT.posted);
+      expect(fold.stdout()).toBe(open("aaaa"));
+      const update = fakeEnv({ root, files: { "/b": report("bbbb") }, respond: c => (c.cmd === "gh" && c.args[1] === "view" && c.args.includes("body") ? { status: 0, stdout: open("aaaa") } : undefined) });
+      expect(run(["pr-body", "7", "--body-file", "/b"], update)).toBe(EXIT.posted);
+      expect(update.posts().find(c => c.args[1] === "edit")!.input).toBe(open("bbbb"));
+      const nested = fakeEnv({ root, files: { "/b": report("cccc") }, respond: c => (c.cmd === "gh" && c.args[1] === "view" && c.args.includes("body") ? { status: 0, stdout: open("bbbb", "\n<details><summary>Tests</summary>\n\nold raw log\n\n</details>\n") } : undefined) });
+      expect(run(["pr-body", "7", "--body-file", "/b"], nested)).toBe(EXIT.posted);
+      expect(nested.posts().find(c => c.args[1] === "edit")!.input).toBe(open("cccc"));
+      const sub = fakeEnv({ root, files: { "/b": report("dddd") }, respond: c => (c.cmd === "gh" && c.args[1] === "view" && c.args.includes("body") ? { status: 0, stdout: open("cccc", "\n<details><summary>Raw log</summary>\n\n## Lens notes\n\nold\n\n</details>\n") } : undefined) });
+      expect(run(["pr-body", "7", "--body-file", "/b"], sub)).toBe(EXIT.posted);
+      expect(sub.posts().find(c => c.args[1] === "edit")!.input).toBe(open("dddd"));
+      const respond = (live: string) => (c: Call) => (c.cmd === "gh" && c.args[1] === "view" && c.args.includes("body") ? { status: 0, stdout: live } : undefined);
+      const hidden = fakeEnv({ root, files: { "/b": report("ffff") }, respond: respond(open("eeee", "\n<!--\n## Draft\nhidden draft\n-->\n")) });
+      expect(run(["pr-body", "7", "--body-file", "/b"], hidden)).toBe(EXIT.posted);
+      expect(hidden.posts().find(c => c.args[1] === "edit")!.input).toBe(open("ffff"));
+      const folded = (summary: string, tests: string) => `What changed for a user.\n\n<details><summary>Summary</summary>\n\n${summary}\n\n</details>\n\n<details><summary>Tests</summary>\n\n${tests}\n\n</details>\n`;
+      for (const repo of [root, none]) {
+        const mixed = fakeEnv({ root: repo, files: { "/b": "What changed for a user.\n\n## Summary\n\nnew summary\n\n<details><summary>Tests</summary>\n\nnew tests\n\n</details>\n" }, respond: respond(folded("old summary", "old tests")) });
+        expect(run(["pr-body", "7", "--body-file", "/b"], mixed)).toBe(EXIT.posted);
+        expect(mixed.posts().find(c => c.args[1] === "edit")!.input).toBe(folded("new summary", "new tests"));
+      }
+      const live = "Opening <!-- see <details> -->\n\n<details><summary>Why</summary>\n\nold\n\n</details>\n\n<details><summary>Tests</summary>\n\n- kept\n\n</details>\n";
+      const commented = fakeEnv({ root, files: { "/b": "## Why\n\nnew\n" }, respond: respond(live) });
+      expect(run(["pr-body", "7", "--body-file", "/b"], commented)).toBe(EXIT.posted);
+      expect(commented.posts().find(c => c.args[1] === "edit")!.input).toBe(live.replace("old", "new"));
+      const marked = "What changed for a user.\n\n## Tests\n\n- one\n\n## Other report\n<!-- gstack-post: keep-unfolded -->\n\nText.\n";
+      const policied = fakeEnv({ root, files: { "/t": TITLE, "/b": marked } });
+      expect(run(["pr-create", "--base", "main", "--title-file", "/t", "--body-file", "/b"], policied)).toBe(EXIT.posted);
+      expect(policied.stdout()).toContain('PLAIN_BODY: PLAIN_BODY_REFUSED unfolded "## Other report"');
+      const free = fakeEnv({ root: none, files: { "/t": TITLE, "/b": marked } });
+      expect(run(["pr-create", "--base", "main", "--title-file", "/t", "--body-file", "/b"], free)).toBe(EXIT.posted);
+      expect(free.stdout()).not.toContain("PLAIN_BODY");
+      expect(JSON.stringify(free.posts())).toContain("## Other report");
+    } finally { fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(none, { recursive: true, force: true }); }
+  });
+
   // Value: protects=bodies go out folded, a ## section replaces the same-titled fold already on the PR, and fold posts nothing;
   // fails_when=a body is posted with open sections or the merge duplicates a folded section; why_new=E1; seam=the fake gh pr view body; no_claim=real gh
   test("a body is posted folded, a ## Tests section replaces the Tests fold, and fold prints without posting", () => {
@@ -1224,9 +1280,41 @@ describe("gstack-post refuses a PR body that breaks the plain shape (exit 4)", (
       expect(fold.stdout()).toBe("Opening.\n\n<details><summary>Tests</summary>\n\n- one\n\n</details>\n");
       expect(fold.calls.filter(c => c.cmd === "gh" || c.cmd === "glab")).toEqual([]);
       const bad = fakeEnv({ root, files: { "/b": LONG } });
-      expect(run(["fold", "--body-file", "/b"], bad)).toBe(EXIT.plainTitle);
-      expect(bad.stderr()).toContain("PLAIN_BODY: refused=2");
+      expect(run(["fold", "--body-file", "/b"], bad)).toBe(EXIT.posted);
+      expect(bad.stderr()).toContain("PLAIN_BODY: warned=2");
+      for (const [value, rule] of [["AKIA" + "1234567890ABCDEF", "aws.access_key"], ["AIza" + "Sy1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7", "google.api_key"]] as const) {
+        const leak = fakeEnv({ root, files: { "/b": `${LONG}\nKey ${value}\n` } });
+        expect(run(["fold", "--body-file", "/b"], leak)).toBe(EXIT.refused);
+        expect(leak.stdout()).toBe("");
+        expect(leak.stderr()).toContain(`RULE: ${rule} `);
+        expect(leak.stderr().includes(value)).toBe(false);
+      }
+      const address = "jane.roe@" + "acmewidgets.io";
+      const personal = fakeEnv({ root, files: { "/b": `Opening.\n\nAsk ${address}\n` } });
+      expect(run(["fold", "--body-file", "/b"], personal)).toBe(EXIT.posted);
+      expect(personal.stderr()).toContain("note: MEDIUM RULE: pii.email LINE: 3 PART: folded body");
+      expect(personal.stderr()).not.toContain(address);
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
+describe("gstack-post unattended session refusal", () => {
+  test("pr-create refuses when GSTACK_SESSION_KIND=unattended while pr-body and pr-title still post", () => {
+    const create = fakeEnv({
+      hostEnv: { GSTACK_SESSION_KIND: "unattended" },
+      files: { "/t": "Fix unattended push guard\n", "/b": "Body text.\n" },
+    });
+    expect(run(["pr-create", "--base", "main", "--title-file", "/t", "--body-file", "/b"], create)).toBe(EXIT.refused);
+    expect(create.stderr()).toContain("UNATTENDED_SHIP: no push, no new PR");
+    expect(create.calls).toEqual([]);
+
+    const update = fakeEnv({
+      hostEnv: { GSTACK_SESSION_KIND: "unattended" },
+      files: { "/t": "Fix unattended push guard\n", "/b": "Updated body.\n" },
+    });
+    expect(run(["pr-body", "7", "--body-file", "/b"], update)).toBe(EXIT.posted);
+    expect(run(["pr-title", "7", "--title-file", "/t"], update)).toBe(EXIT.posted);
+    expect(update.posts().map(c => c.args[1])).toEqual(["edit", "edit"]);
   });
 });
 

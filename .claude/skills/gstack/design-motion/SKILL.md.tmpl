@@ -3,13 +3,14 @@ name: design-motion
 preamble-tier: 2
 version: 1.0.0
 description: |
-  Design motion: animate an approved design into a seamless MP4 and GIF loop.
-  Sources: a /design-shotgun PNG, a /design-html finalized.html, or a URL. Rebuilds the exact frame,
+  Design motion: animate UI in code, or loop an approved design as MP4/GIF.
+  Sources: a /design-shotgun PNG, a /design-html page, or a URL. Rebuilds the exact frame,
   loads it from empty, gives each visual one story, records deterministic
   frames, and exports an MP4 for X, a website GIF and an 800x500 GIF after
   seam, rest and overflow checks. Use when: "animate this design", "make a
   showcase video", "GIF of this UI", "motion mockup". (gstack)
 triggers:
+  - animate this component
   - animate this design
   - make a showcase loop
   - turn the design into a video
@@ -44,12 +45,12 @@ without a seam.
 
 - **Showcase or website decides the motion budget.** A showcase is an artifact: the motion is the content, so every visual gets its story. On a website gstack's rule holds: **one authored motion moment per page.** Animate the one section whose visual most needs explaining; ask before animating a second.
 - **Content never hides behind animation timing.** On a website the section renders complete with no script, under reduced motion, and before the intro fires. The intro is an enhancement that starts on an IntersectionObserver, never an opacity-0 block waiting for scroll.
-- **Only what the design has moves.** No added loading lines, glows, gradients or gradient text, no new copy (showcase accents excepted). Helpers a story needs (a cursor, a duplicate row) match the design and are absent from the still.
-- **No bounce.** Curves never pass 1 (the catalog's bounce-easing tell). Never `scale(0)` an object; only lines and bars grow from zero.
-- **Pulses, marquees and blinking carets are showcase-only accents** on elements that are live indicators, inputs or logo rows in the design. A shipped website keeps none of them running (catalog: pulsing-dot, marquee, blinking-cursor).
-- **Animate `transform`, `opacity`, `filter` and `clip-path` only** (plus a mask angle or `stroke-dashoffset` for sweeps). Blur stays at 14 px or less. Website transitions stay in gstack's 50 to 700 ms range; showcase timing is slower on purpose.
+- **No bounce, no `scale(0)`.** Curves never pass 1 (catalog: bounce-easing); only lines and bars grow from zero.
+- **Website and product motion follow the motion table** (product-motion section); sweeps may also move a mask angle or `stroke-dashoffset`. Showcase timing is slower on purpose.
 
 ## Step 0: Setup and source detection
+
+Product mode (Step 1) skips this step.
 
 ```bash
 SLUG=$(~/.claude/skills/gstack/bin/gstack-slug --get SLUG 2>/dev/null)
@@ -68,7 +69,7 @@ _FINALIZED=$(ls -t "$GSTACK_STATE_ROOT/projects/$SLUG/designs/"*/finalized.html 
 **Pick the source** (the user's explicit choice wins):
 
 1. **An approved /design-shotgun PNG.** Resolve it with `{{BIN_DIR}}/gstack-design-approved "<APPROVED path>"`; on "approved image ... is missing", say so and offer /design-shotgun. Never substitute another image.
-2. **A /design-html `finalized.html`.** The design already exists as live HTML.
+2. **A page from /design-html:** the one the user names, or `FINALIZED` from an older run. The design already exists as live HTML.
 3. **A URL** the user names. A page behind a login: ask for a screenshot and treat it as a PNG.
 4. **A Figma link**, only when `FIGMA_TOKEN: set`. Without the token, ask for an export PNG instead.
 
@@ -90,7 +91,9 @@ Replace `<name>` with a kebab-case name for the design. Later blocks write that 
 
 ## Step 1: Intake and the motion plan
 
-Decide the **context** first: inside a site's codebase, or when the request names a page, it is a **website**; a design with no site is a **showcase**. Unclear: ask once.
+Decide the **context** first: a component in a codebase (a menu, popover, toggle, dialog) is **product**; a site page, or a request naming one, is a **website**; a design with no site is a **showcase**. Unclear: ask once. Product mode leaves the rest of this skill:
+
+{{SECTION:product-motion}}
 
 Gather in one AskUserQuestion, only what the source does not settle: the context, which visuals should act out a story, the deliverables (showcase default: all three exports; website: the animated section in the site's code, exports only when asked), and whether a camera move is wanted (default none). Anything left: assume it and say so in one line.
 
@@ -149,7 +152,7 @@ The phase defaults follow the cycle: dissolve at cycle − 1.0 s, empty beat fro
 - **rest**: the last frame before the dissolve equals `still.png`: every story came back to the design. A story that leaves an inline `translate(0)` on an element fails this; clear the inline style at rest.
 - **overflow**: outside the mask, nothing moves. App frame: every frame equals the empty first frame. Cards: every story frame equals the still. `--mask-grow <px>` covers shadows.
 
-Read `cap/contact-sheet.png` for ghosting, pops, content moving ahead of its card, and stories too timid to see. Fix, recapture and recheck, at most three rounds; then report what still fails, unexported. `FFMPEG_MISSING`: relay its install line and stop.
+Read `cap/contact-sheet.png` for ghosting, pops, content moving ahead of its card, and stories too timid to see. Fix, recapture and recheck until it is clean; when a fix changes nothing, report what still fails, unexported. `FFMPEG_MISSING`: relay its install line and stop.
 
 ## Step 7: Export and report
 

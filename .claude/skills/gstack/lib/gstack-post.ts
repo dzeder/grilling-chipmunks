@@ -18,31 +18,34 @@
  * three visible lines, every `## ` section collapsed), then checked; `fold`
  * prints the folded body and posts nothing.
  * `pr-title` and `pr-create` first check the title against the repository's
- * plain-title policy (lib/plain-title.ts); a refused title posts nothing.
+ * plain-title policy (lib/plain-title.ts). Wording findings in a title or body
+ * are printed as warnings and never stop a post: only the scan below does.
  * The scan runs on the merged bytes, which are the bytes sent.
  *
  * Exit codes: 0 posted; 1 HIGH finding, a raw security finding fingerprint (GST-3076) or oversize input refused;
  * 2 MEDIUM findings need confirmation, printed as `RULE:` lines plus a
  * `TOKEN:` that binds the bytes, destination, operation and findings;
- * 3 `gh`/`glab` failed; 4 the title breaks the plain-title policy, printed as
- * `PLAIN_TITLE:` lines, or the body breaks the shape, printed as `PLAIN_BODY:`
- * lines (title and body are checked in one pass); 64 usage or invalid input. Nothing is posted on any
+ * 3 `gh`/`glab` failed; 4 the plain-title policy file is invalid, so nothing
+ * was checked; 64 usage or invalid input. Nothing is posted on any
  * non-zero exit. bin/gstack-post is the CLI; tests drive `runPost` with a fake
  * runner so the logic is covered on every platform.
  */
 import { createHash } from "crypto";
 import { scan, type Finding, type RepoVisibility } from "./redact-engine";
 import { CI_RUN_WORD_BEFORE } from "./redact-patterns";
+import { isLabSession } from "./lab-provenance";
 import { agentNotesLines, splitAgentNotes } from "./agent-notes";
 import { checkTitle, loadPlainTitlePolicy, PLAIN_TITLE_POLICY_PATH, type PlainTitlePolicy } from "./plain-title";
-import { bodyFindingLine, checkBodyShape, foldSections, unfoldSections } from "./pr-body-shape";
+import { OLD_FOOTER, bodyFindingLine, checkBodyShape, foldSections, headingLines, keepFor, unfoldSections } from "./pr-body-shape";
 import { RECEIPT_FENCE, RUNS_FENCE, RUNS_RE, extractReceipt, placeReceipt, renderReceiptBlock, validateReceipt } from "./ship-receipt";
 import type { ShipReceipt } from "./headless-artifacts";
+import { pushDestination } from "./push-destination";
 import { canonicalRemote } from "./remote-identity";
 import { parseChangelog } from "./changelog-check";
 import { versionWidth } from "./version-source";
 import { securityFingerprints } from "./security-findings";
 import { approvalsGrantStopSpans } from "./approval-record";
+import { guardVorfluxComment } from "./vorflux-guard";
 
 export const OPS = ["pr-comment", "issue-comment", "reply", "pr-title", "pr-body", "pr-create", "issue-create", "fold"] as const;
 export type Op = (typeof OPS)[number];
@@ -59,12 +62,14 @@ export interface PostEnv {
   hostPublish?(op: Op, target: string | undefined, parts: Array<[Part, string]>, dest: HostDest): string;
   /** GH_REPO: gh's PR and issue commands write there, but gh repo view ignores it, so the destination read names it. */
   ghRepo?: string;
+  /** Host environment passed by the CLI for host-specific write guards (e.g. GSTACK_HOST=vorflux). */
+  hostEnv?: NodeJS.ProcessEnv;
 }
 
 /** Where the gh write would have gone, so the host's PR tool can send the hand-off to the same place. */
 export interface HostDest { repo: string; host: string; to?: string; base?: string; head?: string; draft: boolean }
 
-export const EXIT = { posted: 0, refused: 1, confirm: 2, cliFailed: 3, plainTitle: 4, usage: 64 } as const;
+export const EXIT = { posted: 0, refused: 1, confirm: 2, cliFailed: 3, policyInvalid: 4, usage: 64 } as const;
 
 export const USAGE = `usage: gstack-post <op> [<target>] [options]
 
@@ -75,7 +80,7 @@ export const USAGE = `usage: gstack-post <op> [<target>] [options]
   gstack-post pr-body       <pr>    --body-file F [--replace]
   gstack-post pr-create --base <branch> [--head <branch>] [--draft] --title-file F --body-file F
   gstack-post issue-create  --title-file F --body-file F
-  gstack-post fold          --body-file F   (prints the folded body; posts nothing)
+  gstack-post fold          --body-file F   (prints the folded body, or refuses one with a secret; posts nothing)
 
   <pr>/<issue> is a number or a URL of this repository on the same host.
   Options: --host github|gitlab (default: detected from the origin remote)
@@ -91,14 +96,16 @@ export const USAGE = `usage: gstack-post <op> [<target>] [options]
   shell command. The helper scans the exact bytes it sends.
   pr-title and pr-create check the title against ${PLAIN_TITLE_POLICY_PATH}
   (gstack-plain-title) first; a repository without that file is not checked.
+  A title that is not plain words (PLAIN_TITLE: lines) or a body that breaks
+  the shape (PLAIN_BODY: lines) is a warning: the text is still posted.
 
   Exit: 0 posted · 1 HIGH finding or security fingerprint refused · 2 MEDIUM findings need
   confirmation (RULE:/TOKEN: lines on stdout) · 3 gh/glab failed ·
-  4 the title is not plain words (PLAIN_TITLE: lines; rewrite the title file)
-  or the body breaks the shape (PLAIN_BODY: lines; rewrite the body file), or
-  the plain-title policy is invalid; nothing posted · 64 usage
+  4 the plain-title policy is invalid; nothing posted · 64 usage
   Every PR body is folded before it is sent: the lines above the first ## stay
-  visible (at most 3, docs/writing-prs.md), each ## section becomes a fold.
+  visible (at most 3, docs/writing-prs.md), each ## section becomes a fold except
+  one listed in unfolded_headings (or, without a policy, marked
+  <!-- gstack-post: keep-unfolded --> on its first line).
 `;
 
 interface Request {
@@ -220,6 +227,7 @@ function splitSections(body: string): Section[] {
   const lines = body.split(/(?<=\n)/);
   const notes = agentNotesLines(lines);
   let fence: string | null = null;
+  const heads = headingLines(body);
   let badgeAt = -1;
   let inBadge = false;
   let plain = 0;
@@ -241,7 +249,7 @@ function splitSections(body: string): Section[] {
     else if (fence === "receipt") { out.at(-1)!.text += line; if (closes("```")) { fence = null; openText(); } continue; }
     else if (fenceOpen) fence = fenceOpen[1]!;
     else if (fence && closes(fence)) fence = null;
-    else if (fence === null && /^ {0,3}## /.test(bare)) { const title = bare.replace(/^ {0,3}## /, "").trim(); open(`h2:${title.toLowerCase()}`, title); }
+    else if (fence === null && heads[i] && /^ {0,3}## /.test(bare)) { const title = bare.replace(/^ {0,3}## /, "").trim(); open(`h2:${title.toLowerCase()}`, title); }
     if (out.length === 0) openText();
     if (outside && /^ {0,3}<!-- capy-badge:start -->/.test(bare)) { badgeAt = out.at(-1)!.text.length; inBadge = true; }
     else if (inBadge && outside && /<!-- capy-badge:end -->/.test(bare)) inBadge = false;
@@ -296,6 +304,7 @@ function splitSections(body: string): Section[] {
  * there instead of landing beside it while the old one still binds.
  */
 export function mergeBodySections(current: string, incoming: string): { body: string; replaced: string[]; kept: string[]; added: string[]; dropped: string[] } {
+  current = current.split(/(?<=\n)/).filter(line => !OLD_FOOTER.test(line)).join("");
   const now = splitSections(current);
   const next = splitSections(incoming).filter(n => !(n.key.startsWith("text:") && n.text.trim() === ""));
   const lone = next.find(n => n.key === "receipt");
@@ -309,17 +318,16 @@ export function mergeBodySections(current: string, incoming: string): { body: st
 
 const RUNS_BLOCK_RE = new RegExp("^```" + RUNS_FENCE + "[ \\t]*\\r?\\n[\\s\\S]*?\\r?\\n```[ \\t]*(?:\\r?\\n|$)", "m");
 
-/** Every runs block the history reader (lib/ship-receipt.ts receiptRuns) would recognize, not only one at a line start. */
+/** Every block of earlier runs an older gstack wrote, not only one at a line start. */
 const READER_RUNS_RE = new RegExp(RUNS_RE.source, "g");
 
 /**
  * A post that brings its own Agent notes section keeps the live body's run history and none of the file's (GST-2706,
- * GST-2707): the merge replaces the notes, so every runs block the file's notes hold is removed, since the history
- * reader takes the first one it finds, and a block placed before the receipt would stand in for the real history. The
+ * GST-2707): the merge replaces the notes, so every runs block the file's notes hold is removed: it isn't the real history. The
  * runs block placeReceipt would write on the live body (earlier runs, started stubs and the replaced receipt) then goes
- * back, once, right after the posted receipt; with no live history there is none, and gstack-ship-receipt history
- * counts the posted receipt alone. Notes with no receipt (a body between a Step 9 stub and the receipt write) get the
- * live body's runs block in place of the first block they bring, so their stubs are kept and never replaced.
+ * back, once, right after the posted receipt; with no live history there is none. Notes with no receipt get the
+ * live body's runs block in place of the first block they bring, or at their end when they bring none, so a stub or an
+ * owner's stop an older gstack put there is kept.
  */
 function keepRuns(current: string, next: Section[], m: ReturnType<typeof mergeSplit>): ReturnType<typeof mergeSplit> {
   if (!next.some(n => n.key === NOTES_KEY)) return m;
@@ -331,7 +339,9 @@ function keepRuns(current: string, next: Section[], m: ReturnType<typeof mergeSp
   if (!posted) {
     const live = RUNS_RE.exec(current.slice(notesAt(current)))?.[0] ?? "";
     let first = true;
-    return { ...m, body: m.body.slice(0, at) + m.body.slice(at).replace(READER_RUNS_RE, () => first ? (first = false, live) : "") };
+    let notes = m.body.slice(at).replace(READER_RUNS_RE, () => first ? (first = false, live) : "");
+    if (first && live) { const end = notes.lastIndexOf("</details>"); notes = end < 0 ? `${notes.trimEnd()}\n\n${live}` : `${notes.slice(0, end)}${live.trimEnd()}\n\n${notes.slice(end)}`; }
+    return { ...m, body: m.body.slice(0, at) + notes };
   }
   const notes = m.body.slice(at).replace(READER_RUNS_RE, "");
   const end = runs ? /```gstack-ship-receipt[ \t]*\r?\n[\s\S]*?\r?\n```[ \t]*(?:\r?\n|$)/.exec(notes) : null;
@@ -569,7 +579,7 @@ const RECEIPT_LINE_IDS = [
   /(?<=(?<![\w-])ci_carried=(?:[\w.\/-]+:\d{11,20}\/\d{1,4},)*[\w.\/-]+:)(\d{11,20})(?=\/\d{1,4}(?![\w\/]))/dg,
   /@([0-9a-f]{12}) \(\d+ checks, current for ([0-9a-f]{12})\)/dg,
 ];
-type Span = { line: number; from: number; to: number };
+type Span = { line: number; from: number; to: number; card?: true };
 const lineIdSpans = (text: string, line: number): Span[] => RECEIPT_LINE_IDS.flatMap(re => [...text.matchAll(re)].flatMap(m => m.indices!.slice(1).flatMap(ix => ix ? [{ line, from: ix[0] + 1, to: ix[1] }] : [])));
 
 /**
@@ -582,6 +592,8 @@ const lineIdSpans = (text: string, line: number): Span[] => RECEIPT_LINE_IDS.fla
  * outside a fenced code block that opens with a receipt-line prefix (RECEIPT_LINE), its RECEIPT_LINE_IDS values. Only
  * those writers' own output qualifies, so a hand-written, schema-invalid, malformed or unclosed block exempts nothing, and the same number in
  * prose, in any other code block (a receipt-prefixed line inside one included), on a line without a receipt prefix or under any other key still reports.
+ * The two session-id spans (the receipt's run and each runs line's run) are marked card: a pii.cc finding is skipped only when its whole digit
+ * run lies inside one of them (gstack#4725); every other span clears pii.phone.e164 only.
  */
 function receiptIdSpans(text: string): Span[] {
   const lines = text.split("\n");
@@ -612,16 +624,16 @@ function receiptIdSpans(text: string): Span[] {
       }
       return { line, v };
     };
-    const span = (path: Array<string | number>, shape = /^\d{11,20}(?:\/\d{1,4})?$/) => {
+    const span = (path: Array<string | number>, shape = /^\d{11,20}(?:\/\d{1,4})?$/, card?: true) => {
       const { line, v } = at(path);
       if (!shape.test(typeof v === "number" ? String(v) : typeof v === "string" ? v : "")) return;
       const t = lines[line]!;
       const key = path.at(-1);
       const from = t.length - t.trimStart().length + (typeof key === "string" ? JSON.stringify(key).length + 2 : 0) + 1;
-      spans.push({ line: line + 1, from, to: from + JSON.stringify(v).length - 1 });
+      spans.push({ line: line + 1, from, to: from + JSON.stringify(v).length - 1, ...(card ? { card } : {}) });
     };
     const ids = (path: Array<string | number>) => { const { line } = at(path); spans.push(...lineIdSpans(lines[line]!, line + 1)); };
-    span(["run"], SESSION_ID);
+    span(["run"], SESSION_ID, true);
     if (typeof receipt.pregate === "string") ids(["pregate"]);
     receipt.requires_remote?.forEach((_, i) => ids(["requires_remote", i]));
     receipt.ci_carried?.forEach((_, i) => span(["ci_carried", i, "run"]));
@@ -637,7 +649,7 @@ function receiptIdSpans(text: string): Span[] {
       if (typeof entry.head !== "string" || !/^[0-9a-f]{40}$/.test(entry.head) || typeof entry.run !== "string" || !SESSION_ID.test(entry.run)) continue;
       const before = Object.keys(entry).slice(0, Object.keys(entry).indexOf("run"));
       const from = JSON.stringify(Object.fromEntries(before.map(k => [k, entry[k]]))).length + (before.length ? 1 : 0) + '"run":'.length;
-      spans.push({ line: i + 1, from, to: from + JSON.stringify(entry.run).length - 1 });
+      spans.push({ line: i + 1, from, to: from + JSON.stringify(entry.run).length - 1, card: true });
     }
   }
   return spans;
@@ -650,9 +662,12 @@ function scanParts(parts: Array<[Part, string]>, vis: RepoVisibility, selfEmail:
   for (const [part, text] of parts) {
     const result = scan(text, { repoVisibility: vis, allowlist, ...(selfEmail ? { selfEmail } : {}) });
     oversize ||= result.oversize;
-    const runIds = result.findings.some(f => f.id === "pii.phone.e164") ? [...receiptIdSpans(text), ...approvalsGrantStopSpans(text)] : [];
+    const runIds: Span[] = result.findings.some(f => f.id === "pii.phone.e164" || f.id === "pii.cc") ? [...receiptIdSpans(text), ...approvalsGrantStopSpans(text)] : [];
+    const lines = text.split("\n");
+    const cardEnd = (f: Finding) => { const re = /\b(?:\d[ -]?){13,19}\b/y; re.lastIndex = f.col - 1; return re.exec(lines[f.line - 1] ?? "") ? re.lastIndex : Infinity; };
     for (const finding of result.findings) {
       if (finding.id === "pii.phone.e164" && runIds.some(s => s.line === finding.line && s.from <= finding.col && finding.col <= s.to)) continue;
+      if (finding.id === "pii.cc" && runIds.some(s => s.card && s.line === finding.line && s.from <= finding.col && cardEnd(finding) <= s.to)) continue;
       found.push({ part, finding });
     }
   }
@@ -736,9 +751,8 @@ function send(env: PostEnv, kind: HostKind, req: Request, n: string | undefined,
 }
 
 /**
- * The plain-title check (R76, lib/plain-title.ts) against the checkout's `.gstack/plain-titles.json`: true when the
- * title passes or the repository has no policy. A finding prints one `PLAIN_TITLE:` line each, in gstack-plain-title's
- * format, then `PLAIN_TITLE: refused=<n>`; an invalid policy refuses too, so nothing is posted until it is fixed.
+ * The plain-title policy (R76, lib/plain-title.ts) from the checkout's `.gstack/plain-titles.json`, or null without one.
+ * An invalid policy refuses, so nothing is posted unchecked until it is fixed; a comment only warns.
  */
 function plainPolicy(env: PostEnv, comment = false): PlainTitlePolicy | null | "invalid" {
   const top = env.run("git", ["rev-parse", "--show-toplevel"]);
@@ -752,32 +766,24 @@ function plainPolicy(env: PostEnv, comment = false): PlainTitlePolicy | null | "
   }
 }
 
-function plainTitle(env: PostEnv, title: string, policy: PlainTitlePolicy | null | "invalid"): boolean {
-  if (policy === "invalid") return false;
+/** Warns about a title that is not in plain words: one `PLAIN_TITLE:` line per finding, in gstack-plain-title's format, then `PLAIN_TITLE: warned=<n>`. */
+function warnTitle(env: PostEnv, title: string, policy: PlainTitlePolicy | null): void {
   const findings = checkTitle(title, policy);
-  if (!findings.length) return true;
+  if (!findings.length) return;
   const clean = (s: string) => s.replace(/[\u0000-\u001f\u007f"]/g, " ").slice(0, 80);
-  for (const f of findings) env.out(`PLAIN_TITLE: ${f.code} ${f.kind} "${clean(f.match)}" — ${f.hint}\n`);
-  env.out(`PLAIN_TITLE: refused=${findings.length}\n`);
-  env.err("gstack-post: the title is not in plain words; nothing was posted. Rewrite the title file so its front says what changed for a gstack user (one trailing issue code like (GST-1713) is fine), then rerun.\n");
-  return false;
+  for (const f of findings) env.out(`PLAIN_TITLE: ${f.code} ${f.kind} "${clean(f.match)}" — ${f.hint} (warning only)\n`);
+  env.out(`PLAIN_TITLE: warned=${findings.length}\n`);
 }
 
 /**
- * The body shape check (lib/pr-body-shape.ts) on the folded bytes: one `PLAIN_BODY:` line per finding, then
- * `PLAIN_BODY: refused=<n>` or `warned=<n>`. Findings refuse only with a policy file and for a PR created on or after
- * its body_since (an existing PR's date is read only when a finding needs it); anything else, comments included, warns.
+ * Warns about the shape (lib/pr-body-shape.ts) of the folded bytes: one `PLAIN_BODY:` line per finding, then
+ * `PLAIN_BODY: warned=<n>`. A comment is checked for listed words only.
  */
-function plainBody(env: PostEnv, body: string, policy: PlainTitlePolicy | null | "invalid", createdAt: () => string | undefined, comment = false): boolean {
-  if (policy === "invalid") return false;
-  const findings = comment ? (policy ? checkBodyShape(`<details>\n\n${body}\n\n</details>`, policy.terms).filter(f => f.kind === "term") : []) : checkBodyShape(body, policy?.terms ?? []);
-  if (!findings.length) return true;
-  const when = comment || !policy ? undefined : createdAt();
-  const refuse = !!policy && !comment && (when === undefined || Date.parse(when) >= Date.parse(policy.body_since ?? policy.since));
-  for (const f of findings) env.out(bodyFindingLine(f, !refuse) + "\n");
-  env.out(`PLAIN_BODY: ${refuse ? "refused" : "warned"}=${findings.length}\n`);
-  if (refuse) env.err("gstack-post: the body does not have the plain shape; nothing was posted. Rewrite the body file the way each PLAIN_BODY: line says (docs/writing-prs.md), then rerun.\n");
-  return !refuse;
+function warnBody(env: PostEnv, body: string, policy: PlainTitlePolicy | null, comment = false): void {
+  const findings = comment ? (policy ? checkBodyShape(`<details>\n\n${body}\n\n</details>`, policy.terms).filter(f => f.kind === "term") : []) : checkBodyShape(body, policy?.terms ?? [], keepFor(policy));
+  if (!findings.length) return;
+  for (const f of findings) env.out(bodyFindingLine(f, true) + "\n");
+  env.out(`PLAIN_BODY: warned=${findings.length}\n`);
 }
 
 export function runPost(argv: string[], env: PostEnv, configBin = "gstack-config"): number {
@@ -788,16 +794,36 @@ export function runPost(argv: string[], env: PostEnv, configBin = "gstack-config
   try {
     const req = parseArgs(argv);
     if (req.op === "fold") {
-      const folded = foldSections(readText(env, req.bodyFile!, "body"));
+      const policy = plainPolicy(env), folded = foldSections(readText(env, req.bodyFile!, "body"), policy === "invalid" ? [] : policy?.unfolded_headings);
+      const secrets = scanParts([["body", folded]], "unknown", undefined, []);
+      const held = secrets.found.filter(m => m.finding.severity === "HIGH" || (m.finding.severity === "MEDIUM" && m.finding.category === "secret"));
+      if (secrets.oversize || held.length) {
+        for (const m of held) env.err(`RULE: ${m.finding.id} LINE: ${m.finding.line} PART: folded body\n`);
+        env.err("gstack-post fold: refused, the body holds a secret or is too large to scan, and fold's output is posted by a tool that does not scan it. Nothing was printed. Remove the value and replace the credential; for a false match, post with gstack-post pr-body, which can ask about it.\n");
+        return EXIT.refused;
+      }
+      for (const m of secrets.found.filter(f => f.finding.severity === "MEDIUM")) env.err(`note: MEDIUM RULE: ${m.finding.id} LINE: ${m.finding.line} PART: folded body\n`);
       env.out(folded.endsWith("\n") ? folded : folded + "\n");
-      return plainBody({ ...env, out: env.err }, folded, plainPolicy(env), () => undefined) ? EXIT.posted : EXIT.plainTitle;
+      if (policy === "invalid") return EXIT.policyInvalid;
+      warnBody({ ...env, out: env.err }, folded, policy);
+      return EXIT.posted;
+    }
+    const hostEnv = env.hostEnv ?? process.env;
+    if (isLabSession(hostEnv)) {
+      env.err(`gstack-post ${req.op}: LAB_PR_MUTATION_REFUSED: refusing remote GitHub/GitLab mutation from an experimental lab session; roll back to stable gstack before posting to shared PRs or issues\n`);
+      return EXIT.cliFailed;
+    }
+    if (req.op === "pr-create" && hostEnv.GSTACK_SESSION_KIND === "unattended") {
+      env.err("gstack-post pr-create: refused in unattended session (UNATTENDED_SHIP: no push, no new PR); hand the branch, the commit and the PR text to the session that started this one, which opens the PR. Nothing was posted.\n");
+      return EXIT.refused;
     }
     const remote = resolveRemote(env, req.host);
     if (req.op === "reply" && remote.kind !== "github") throw new UsageError("reply is supported on GitHub only");
     const n = req.target === undefined ? undefined : targetNumber(req.target, req.op, remote);
     const title = req.titleFile ? readText(env, req.titleFile, "title") : undefined;
     const policy = req.op === "issue-create" ? null : plainPolicy(env, COMMENT_OPS.has(req.op));
-    const titleOk = title === undefined || !(req.op === "pr-title" || req.op === "pr-create") || plainTitle(env, title, policy);
+    if (policy === "invalid") return EXIT.policyInvalid;
+    if (title !== undefined && (req.op === "pr-title" || req.op === "pr-create")) warnTitle(env, title, policy);
     let body = req.bodyFile ? readText(env, req.bodyFile, "body") : undefined;
     if (req.op === "pr-body" && !req.replace) {
       const current = currentBody(env, remote.kind, n!);
@@ -810,17 +836,15 @@ export function runPost(argv: string[], env: PostEnv, configBin = "gstack-config
       const list = (names: string[]) => (names.length ? names.join(", ") : "none");
       env.err(`gstack-post: pr-body merged by section: replaced ${list(m.replaced)}; kept ${list(m.kept)}; added ${list(m.added)}${m.dropped.length ? `; dropped ${m.dropped.join(", ")}` : ""}\n`);
     }
-    if (body !== undefined && (req.op === "pr-body" || req.op === "pr-create")) body = foldSections(body);
-    const createdAt = () => { const r = env.run("gh", ["pr", "view", n!, "--json", "createdAt", "--jq", ".createdAt"]); return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : undefined; };
-    const bodyOk = body === undefined || req.op === "issue-create" || plainBody(env, body, policy, req.op === "pr-create" ? () => undefined : createdAt, COMMENT_OPS.has(req.op));
-    if (!titleOk || !bodyOk) return EXIT.plainTitle;
+    if (body !== undefined && (req.op === "pr-body" || req.op === "pr-create")) body = foldSections(body, policy?.unfolded_headings);
+    if (body !== undefined && req.op !== "issue-create") warnBody(env, body, policy, COMMENT_OPS.has(req.op));
     if (body !== undefined && req.attribute) body = attributionCallout(req.attribute) + body;
     const parts: Array<[Part, string]> = [];
     if (title !== undefined) parts.push(["title", title]);
     if (body !== undefined) parts.push(["body", body]);
     const leaked = parts.flatMap(([, text]) => securityFingerprints(text));
     if (leaked.length) {
-      env.err(`gstack-post: refused, the text names security finding ${[...new Set(leaked)].join(", ")}. GitHub text is public: write the security finding as the redacted line gstack prints (security finding, details recorded privately) and keep its location and reason in the private record (docs/troubleshooting.md#security-finding-in-body). Nothing was posted.\n`);
+      env.err(`gstack-post: refused, the text names security finding ${[...new Set(leaked)].join(", ")}. GitHub text is public: write the security finding as the redacted line gstack prints (security finding, details recorded privately) and keep its location and reason in the private record (crew/docs/troubleshooting.md#security-finding-in-body). Nothing was posted.\n`);
       return EXIT.refused;
     }
 
@@ -857,6 +881,53 @@ export function runPost(argv: string[], env: PostEnv, configBin = "gstack-config
         return EXIT.confirm;
       }
     }
+    if (COMMENT_OPS.has(req.op) && remote.kind === "github" && body !== undefined && env.hostEnv) {
+      const probe = guardVorfluxComment({
+        source: "gstack-post",
+        op: req.op,
+        target: n,
+        to: req.to,
+        body,
+        env: env.hostEnv,
+      });
+      if (probe.refused) {
+        const ghRepo = env.ghRepo?.trim();
+        const origin = remote.segments.join("/");
+        let destRepo = "";
+        let destUrl = "";
+        const view = env.run("gh", ["repo", "view", ...(ghRepo ? [ghRepo] : []), "--json", "nameWithOwner,url"]);
+        if (view.status === 0) {
+          try {
+            const v = JSON.parse(view.stdout);
+            if (v && typeof v.nameWithOwner === "string" && v.nameWithOwner.trim()) destRepo = v.nameWithOwner.trim();
+            if (v && typeof v.url === "string" && v.url.trim()) destUrl = v.url.trim().replace(/\/+$/, "");
+          } catch {}
+        }
+        if (view.status !== 0 || !destRepo || !destUrl) {
+          env.err(`gstack-post: cannot resolve the repository gh would have written to (gh repo view${ghRepo ? ` ${ghRepo}` : ""} --json nameWithOwner,url: ${view.stderr.trim().split("\n")[0] || "no repository"}); nothing was posted\n`);
+          return EXIT.cliFailed;
+        }
+        if (req.target !== undefined && !/^[1-9][0-9]*$/.test(req.target) && origin.toLowerCase() !== destRepo.toLowerCase()) {
+          env.err(`gstack-post: target ${req.target} names ${origin}, but gh resolves ${destRepo} (gh repo set-default or GH_REPO); pass the number of the ${destRepo} pull request or issue; nothing was posted\n`);
+          return EXIT.usage;
+        }
+        const blocked = guardVorfluxComment({
+          source: "gstack-post",
+          op: req.op,
+          target: n,
+          to: req.to,
+          repo: destRepo,
+          repoUrl: destUrl,
+          body,
+          env: env.hostEnv,
+        });
+        if (blocked.refused) {
+          env.out(blocked.stdout);
+          env.err(blocked.stderr);
+          return EXIT.refused;
+        }
+      }
+    }
     if (env.hostPublish) {
       let head = req.head;
       if (req.op === "pr-create" && !head) {
@@ -872,9 +943,16 @@ export function runPost(argv: string[], env: PostEnv, configBin = "gstack-config
         if (view.status !== 0 || !dest.repo) { env.err(`gstack-post: cannot resolve the repository gh would have written to (gh repo view${ghRepo ? ` ${ghRepo}` : ""} --json nameWithOwner,url: ${view.stderr.trim().split("\n")[0] || "no repository"}); nothing was handed off\n`); return EXIT.cliFailed; }
         const origin = remote.segments.join("/");
         if (req.target !== undefined && !/^[1-9][0-9]*$/.test(req.target) && origin.toLowerCase() !== dest.repo.toLowerCase()) { env.err(`gstack-post: target ${req.target} names ${origin}, but the hand-off goes to ${dest.repo}, the repository gh resolves (gh repo set-default or GH_REPO); pass the number of the ${dest.repo} pull request or issue; nothing was handed off\n`); return EXIT.usage; }
-        if (req.op === "pr-create" && head && !head.includes(":") && origin.toLowerCase() !== dest.repo.toLowerCase()) {
-          if (remote.host.toLowerCase() !== dest.host.toLowerCase() || remote.segments.length !== 2) { env.err(`gstack-post: pr-create from ${remote.host}/${origin} into ${dest.host}/${dest.repo}: the head branch is on another host or a nested namespace, so the host's PR tool cannot name it; pass --head <owner>:<branch>; nothing was handed off\n`); return EXIT.usage; }
-          head = `${remote.segments[0]}:${head}`;
+        if (req.op === "pr-create" && head && !head.includes(":")) {
+          const to = pushDestination(head, args => env.run("git", args));
+          if ("error" in to) throw new UsageError(to.error);
+          const from = to.remote === "origin" ? remote : hostedId(env.run("git", ["remote", "get-url", "--push", to.remote]).stdout);
+          if (!from) throw new UsageError(`cannot read which repository ${to.remote} pushes to; pass --head <owner>:<branch>`);
+          const pushed = from.segments.join("/");
+          if (pushed.toLowerCase() !== dest.repo.toLowerCase()) {
+            if (from.host.toLowerCase() !== dest.host.toLowerCase() || from.segments.length !== 2) { env.err(`gstack-post: pr-create from ${from.host}/${pushed} into ${dest.host}/${dest.repo}: the head branch is on another host or a nested namespace, so the host's PR tool cannot name it; pass --head <owner>:<branch>; nothing was handed off\n`); return EXIT.usage; }
+            head = `${from.segments[0]}:${head}`;
+          }
         }
       }
       let line: string;

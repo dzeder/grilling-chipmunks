@@ -55,7 +55,7 @@ describe('host selection: Claude-only cases skip with a reason, never fail', () 
     for (const id of gateCases) expect(hostSkipReason(id, 'claude')).toBeNull();
     for (const id of adapterCases) expect(hostSkipReason(id, 'codex')).toBeNull();
     expect(hostSkipReason('plan-mode-no-op', 'codex')).toBe(`Claude-only on the codex host: ${CLAUDE_ONLY_REASONS.pty}`);
-    expect(hostSkipReason('ship-docsync-store', 'codex')).toContain('not ported to the Codex host');
+    expect(hostSkipReason('shared-libs-read-only', 'codex')).toContain('not ported to the Codex host');
     expect(hostSkipReason('plan-ceo-review', 'codex')).toContain('no Codex host metadata');
   });
 
@@ -88,7 +88,7 @@ describe('host selection: Claude-only cases skip with a reason, never fail', () 
     const hostExcluded = manifest.entries.filter(entry => entry.status === 'excluded' && entry.reason?.includes('Claude-only on the codex host'));
     expect(hostExcluded.length).toBeGreaterThan(0);
     for (const entry of hostExcluded) expect(entry.reason, entry.file).toStartWith('skipped: ');
-    expect(manifest.entries.some(entry => entry.file === 'test/skill-e2e-ship-docsync.test.ts#ship-docsync-store' && entry.status === 'excluded')).toBe(true);
+    expect(manifest.entries.some(entry => entry.file === 'test/skill-e2e-shared-libs.test.ts#shared-libs-read-only' && entry.status === 'excluded')).toBe(true);
   });
 
   test('the Claude host plans exactly as before, with no host on the manifest', () => {
@@ -128,13 +128,13 @@ describe('per-case host metadata', () => {
     for (const id of Object.keys(E2E_HOSTS)) expect(Object.hasOwn(E2E_TOUCHFILES, id), id).toBe(true);
   });
 
-  test('classifies 52 adapter-only, 27 Claude-specific, 26 rework and 1 host-neutral case', () => {
+  test('classifies 38 adapter-only, 15 Claude-specific, 4 rework and 1 host-neutral case', () => {
     const counts: Record<string, number> = {};
     for (const support of Object.values(E2E_HOSTS)) counts[support] = (counts[support] ?? 0) + 1;
-    expect(counts.both).toBe(52);
-    expect(counts.rework).toBe(26);
+    expect(counts.both).toBe(38);
+    expect(counts.rework).toBe(4);
     expect(counts['host-neutral']).toBe(1);
-    expect(['pty', 'sdk', 'subagents', 'skill-tool', 'hermetic', 'self-host'].reduce((sum, reason) => sum + (counts[reason] ?? 0), 0)).toBe(27);
+    expect(['pty', 'sdk', 'subagents', 'skill-tool', 'hermetic', 'self-host'].reduce((sum, reason) => sum + (counts[reason] ?? 0), 0)).toBe(15);
   });
 });
 
@@ -226,15 +226,21 @@ describe('Codex runner parity', () => {
   });
 
   test('sandbox, effort and model settings', () => {
-    expect(codexHostExecArgs('gpt-6.1-sol', 'go', {})).toEqual(['exec', '--json', '-s', 'danger-full-access', '--skip-git-repo-check', '--model', 'gpt-6.1-sol', 'go']);
-    expect(codexHostExecArgs('gpt-6.1-sol', 'go', { GSTACK_CODEX_EFFORT: 'high' })).toContain('model_reasoning_effort="high"');
-    expect(codexHostExecArgs('m', 'go', { GSTACK_CODEX_SANDBOX: 'workspace-write' })).toEqual(
-      ['exec', '--json', '-s', 'workspace-write', '--skip-git-repo-check', '--model', 'm', '-c', 'sandbox_workspace_write.network_access=true', 'go']);
+    expect(codexHostExecArgs('gpt-6.1-sol', 'go', {})).toEqual([
+      'exec', '--json', '-s', 'danger-full-access', '--skip-git-repo-check', '--model', 'gpt-6.1-sol', '-c', 'model_reasoning_effort="high"', 'go',
+    ]);
+    expect(codexHostExecArgs('gpt-6.1-sol', 'go', { GSTACK_CODEX_EFFORT: 'medium' })).toContain('model_reasoning_effort="medium"');
+    expect(codexHostExecArgs('m', 'go', { GSTACK_CODEX_SANDBOX: 'workspace-write' })).toEqual([
+      'exec', '--json', '-s', 'workspace-write', '--skip-git-repo-check', '--model', 'm',
+      '-c', 'sandbox_workspace_write.network_access=true', '-c', 'model_reasoning_effort="high"', 'go',
+    ]);
     expect(() => codexHostExecArgs('m', 'go', { GSTACK_CODEX_SANDBOX: 'none' })).toThrow('GSTACK_CODEX_SANDBOX');
     expect(() => codexHostExecArgs('m', 'go', { GSTACK_CODEX_EFFORT: 'high" -c x="y' })).toThrow('GSTACK_CODEX_EFFORT');
+    expect(() => codexHostExecArgs('gpt-6.3-astra', 'go', { GSTACK_CODEX_EFFORT: 'persistent' })).toThrow(/GSTACK_CODEX_ALLOW_PERSISTENT=1/);
+    expect(codexHostExecArgs('gpt-6.3-astra', 'go', { GSTACK_CODEX_EFFORT: 'persistent', GSTACK_CODEX_ALLOW_PERSISTENT: '1' })).toContain('model_reasoning_effort="persistent"');
     expect(codexHostModel('claude-opus-4-7', { GSTACK_CODEX_MODEL: 'gpt-6.1-sol' })).toBe('gpt-6.1-sol');
     expect(codexHostModel('gpt-6-astra', { GSTACK_CODEX_MODEL: 'gpt-6.1-sol' })).toBe('gpt-6-astra');
-    expect(codexHostModel(undefined, {})).toBe('gpt-6-astra');
+    expect(codexHostModel(undefined, {})).toBe('gpt-6.3-astra');
   });
 
   test('every shard on the Codex host gets the CI Codex install', () => {
