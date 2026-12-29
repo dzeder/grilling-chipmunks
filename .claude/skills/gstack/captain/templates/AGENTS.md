@@ -17,13 +17,15 @@ again. Append; never rewrite an owner's words.
   batched.
 
 ## Merging (<owner>, <date>: "<words>")
-- One controller merges, through a train (`/captain`, the merge-train section). Lanes send
+- One controller merges (`/captain`): under `merge: direct` each PR lands on its own green
+  head with `gstack-ship-queue land --pin`, otherwise through a train. Lanes send
   READY and never merge. Standing approval to merge when green: "<words>".
 - A merge outside a train costs a backstop gate; none without the owner's words.
 
 ## Spend (<owner>, <date>: "<words>")
 - Pre-approved: train gates, bisects, the backstop, screens, focused paid cases. Cap per
-  rerun: <amount>. Over the cap is a fresh ask.
+  rerun: <amount>. Over an explicit owner-set cap or external spend limit is a fresh owner
+  ask; routine in-scope engineering adjustments within crew share stay with the controller.
 
 ## Asks to the owner (<owner>, <date>: "<words>")
 - The ask format (gstack crew/docs/captain.md), explained like I'm five: <Captain name>, then one

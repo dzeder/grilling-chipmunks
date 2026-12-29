@@ -7,8 +7,8 @@
 // reader, a brief mismatch or a failing bin returns `STOP:` for the parent; nothing is dropped. The outside
 // voice is the exception (GST-1104): one that hangs past stuckMs is stopped, and one that hangs, ends empty, or
 // stops or fails without findings is collected as unavailable coverage (one that left findings is collected); Step 11 returns OUTSIDE_RECORD: for its review-log rows.
-// A cyber_policy refusal (R95) also plans the next attempt (`gstack-review-dispatch retry`): GPT-6 Astra on the read-only brief,
-// then Gemini 4 Carbon on the original; the record names the last attempt and, once all were refused, the missing second-family read.
+// A cyber_policy refusal also plans the next attempt (`gstack-review-dispatch retry`): the newest Claude Opus on the read-only brief,
+// then Gemini 4 Carbon on the original (never silently falling back to GPT Astra); the record names the last attempt and, once all were refused, the missing second-family read.
 // Once Phase 2 has started <run dir>/parts (the parent of input.out), each poll or finished pass also
 // returns the next phase's section parts that fit its 32 KB (`gstack-ship-parts next`, GSTA-167 C5);
 // after a return that never reached the parent, rerun with input.resendParts to get that batch again.
@@ -28,6 +28,17 @@ const sh = async (cmd) => {
   const r = await tools.capy.bash({ command: (input.launch ? '. ' + q(input.launch) + ' && ' : '') + (input.cwd ? 'cd ' + q(input.cwd) + ' && ' : '') + cmd, description: 'Ship review pass ' + input.pass, timeout: 300 });
   return { code: r.exit_code, out: r.output || '' };
 };
+const WRITE_BYTES = 60000;
+const put = async (file, content) => {
+  const bytes = new TextEncoder().encode(String(content));
+  for (let at = 0; at === 0 || at < bytes.length; at += WRITE_BYTES) {
+    let raw = '';
+    for (const b of bytes.subarray(at, at + WRITE_BYTES)) raw += String.fromCharCode(b);
+    const first = at === 0;
+    const r = await sh((first ? 'mkdir -p -- "$(dirname -- ' + q(file) + ')" && ' : '') + 'printf %s ' + q(btoa(raw)) + ' | base64 -d ' + (first ? '> ' : '>> ') + q(file));
+    if (r.code !== 0) throw new Error('writing ' + file + ' exited ' + r.code + ': ' + r.out.slice(-300));
+  }
+};
 const bin = 'gstack-review-dispatch';
 const sweepCmd = (stage, phase) => bin + ' sweep --manifest ' + q(input.out.replace(/\/+$/, '') + '/pass-manifest.json') + ' --stage ' + stage + ' --phase ' + phase;
 const finish = (tail) => {
@@ -40,7 +51,7 @@ const finish = (tail) => {
 const stop = (why) => finish(['STOP: ' + why]);
 const logStart = input.stage === 'voices' ? (input.logStart ?? ['adversarial-review']) : (input.logStart || []);
 if (!Array.isArray(logStart) || !logStart.every((s) => typeof s === 'string' && s.trim())) return stop('input.logStart must be a list of review-log start skills (strings), got ' + JSON.stringify(input.logStart) + '; nothing ran');
-if (input.stage === 'voices' && !(logStart.length && logStart.every((s) => s.split(' ')[0] === 'adversarial-review'))) return stop('Step 11 (stage "voices") takes the adversarial-review start token, which Step 11.5 binds, so its logStart is ["adversarial-review"] (with any --reservation in input.reservation) or omitted, never ' + JSON.stringify(input.logStart) + '; nothing ran');
+if (input.stage === 'voices' && !(logStart.length && logStart.every((s) => s.split(' ')[0] === 'adversarial-review' || s.split(' ')[0] === 'edge-case-audit'))) return stop('Step 11 (stage "voices") takes the adversarial-review start token, which Step 11.5 binds, so its logStart is omitted (one adversarial-review start per voice row it logs: the native adversarial and the second-model reader each log their own row) or lists only adversarial-review (with any --reservation in input.reservation), never ' + JSON.stringify(input.logStart) + '; nothing ran');
 const runDir = input.out.replace(/\/+$/, '').replace(/\/[^/]+$/, '');
 const nextPhase = input.stage === 'voices' ? 5 : input.step === '14.5' ? 7 : 4;
 const withParts = async (tail) => {
@@ -52,11 +63,38 @@ const withParts = async (tail) => {
   return finish(p.code === 0 ? [...tail.slice(0, -1), ...body, tail[tail.length - 1]] : [...tail.slice(0, -1), ...body]);
 };
 
+const mf = input.out.replace(/\/+$/, '') + '/pass-manifest.json';
+const topCmd = 'if d=$(git rev-parse --show-toplevel 2>&1); then cd "$d" && pwd -P; else case "$d" in *"not a git repository"*) echo NOT_A_CHECKOUT ;; *) echo "$d"; exit 1 ;; esac; fi';
+const checkReaderReach = async (want, bases) => {
+  const reach = await tools.capy.bash({ command: 'b=none; for c in ' + bases.map(q).join(' ') + '; do git cat-file -e "$c^{commit}" 2>/dev/null && b=$c; done; echo "$b" && echo "$( (' + topCmd + ') 2>&1 | head -n1)" && cd ' + q(want) + ' 2>&1 && ' + topCmd, description: 'Ship review pass ' + input.pass + ' reader reach check', timeout: 300 });
+  const [heldBase, startTop, ...rest] = (reach.output || '').trim().split('\n');
+  const got = rest.join('\n').trim();
+  if (heldBase !== 'none' && startTop !== want) return 'readers on the shared machine start in ' + startTop + ', not in ' + want + ', the checkout this pass ships, and ' + startTop + ' also holds its diff base ' + heldBase + '; a reader that ran a brief command without its cd would review that checkout\'s diff with no error, so no start token was taken and no reader was dispatched. Start /ship in the shipped checkout: run it from a thread whose working directory is ' + want + ', or one whose working directory holds no checkout of this history';
+  if (reach.exit_code !== 0 || got !== want) return 'readers on the shared machine cannot reach ' + want + ', the checkout this pass ships: ' + got.slice(-300) + '; no start token was taken and no reader was dispatched. Each brief tells its reader to cd there before anything else, so that path must be readable from the directory readers start in';
+  return null;
+};
+let preCheckedWant = null;
+let preCheckedBases = null;
+if (input.cwd) {
+  const pre = await sh('if [ -f ' + q(mf) + ' ]; then echo EXISTS; else w=$(' + topCmd + '); st=$?; echo "$w"; if [ "$st" -ne 0 ] || [ "$w" = NOT_A_CHECKOUT ]; then exit 1; fi; mb=$(git merge-base ' + q('origin/' + input.base) + ' HEAD 2>/dev/null || git merge-base ' + q(input.base) + ' HEAD 2>/dev/null || git rev-parse --verify -q HEAD 2>/dev/null || true); echo "$mb"; fi');
+  const preLines = pre.out.trim().split('\n');
+  if (preLines[0] !== 'EXISTS') {
+    const want = (preLines[0] || '').trim();
+    if (pre.code !== 0 || !want || want === 'NOT_A_CHECKOUT') return stop('cannot read the checkout input.cwd names (' + input.cwd + '): ' + want.slice(-300));
+    const mb = (preLines[1] || '').trim();
+    const bases = [...new Set([input.diffBase, mb].filter(Boolean))];
+    const reachErr = await checkReaderReach(want, bases);
+    if (reachErr) return stop(reachErr);
+    preCheckedWant = want;
+    preCheckedBases = new Set(bases);
+  }
+}
+
 const passCmd = [bin, 'pass', '--base', q(input.base), '--out', q(input.out), '--pass', q(input.pass)];
 if (input.ledger) passCmd.push('--ledger', q(input.ledger));
 if (input.extras && typeof input.extras !== 'string') {
   const file = input.out.replace(/\/+$/, '') + '/extras.json';
-  await tools.capy.write({ path: file, content: JSON.stringify(Array.isArray(input.extras) ? input.extras : [input.extras]) });
+  await put(file, JSON.stringify(Array.isArray(input.extras) ? input.extras : [input.extras]));
   passCmd.push('--extras', q(file));
 } else if (input.extras) passCmd.push('--extras', q(input.extras));
 if (input.learnings) passCmd.push('--learnings-file', q(input.learnings));
@@ -65,13 +103,21 @@ if (input.step === '14.5') passCmd.push('--audit-only');
 if (input.stage === 'voices') passCmd.push('--voices');
 for (const [k, v] of Object.entries(input.fixCheck || {})) passCmd.push('--' + k.replace('_', '-'), q(v));
 passCmd.push('--', ...(input.planFlags || []).map(q));
+const capLines = (out) => String(out || '').split('\n').filter((l) => /^(PR_ROUND_CAP|AMBIGUOUS_REVIEW_START|UNCONSUMED_STARTS|STOP_RECORD|PRIOR_ROUNDS|REVIEW_EVIDENCE|PRESERVED_EVIDENCE|UNRESOLVED_BLOCKERS|HUMAN_DISPOSITION_REQUIRED): /.test(l));
 const pr = await sh(passCmd.join(' '));
-if (pr.code !== 0) return stop('gstack-review-dispatch pass exited ' + pr.code + ': ' + pr.out.slice(-1500));
+if (pr.code !== 0) {
+  const esc = capLines(pr.out);
+  if (esc.length) {
+    lines.push(...esc);
+    const kind = esc.some((l) => l.startsWith('PR_ROUND_CAP:')) ? 'PR_ROUND_CAP: branch two-round review cap reached' : 'AMBIGUOUS_REVIEW_START: unconsumed unmatched review start on branch';
+    return stop(kind + '; zero prompts or subagents dispatched');
+  }
+  return stop('gstack-review-dispatch pass exited ' + pr.code + ': ' + pr.out.slice(-1500));
+}
 const passOut = pr.out.trimEnd().split('\n');
 if (passOut[passOut.length - 1].startsWith('PASS: none ')) return finish(passOut);
 const resumed = passOut.some((l) => l.startsWith('MANIFEST: ') && l.endsWith(' resumed'));
 lines.push(...passOut.filter((l) => !resumed || l.startsWith('MANIFEST: ')));
-const mf = input.out.replace(/\/+$/, '') + '/pass-manifest.json';
 
 const load = async () => {
   const r = await sh(bin + ' show --manifest ' + q(mf));
@@ -85,10 +131,20 @@ const mark = async (reader, state, extra) => {
   const r = await sh(cmd);
   if (r.code !== 0) throw new Error('mark ' + reader + ' ' + state + ' failed: ' + r.out.slice(-500));
 };
+const parseCredits = (cost) => {
+  if (!cost || typeof cost !== 'object') return null;
+  if (typeof cost.credits === 'number' && Number.isFinite(cost.credits) && cost.credits >= 0) return cost.credits;
+  if (typeof cost.dollars === 'number') return Number.isFinite(cost.dollars) && cost.dollars >= 0 ? Math.round(cost.dollars * 100000) / 100 : null;
+  if (typeof cost.dollars !== 'string') return null;
+  const m = /^\$?\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)$/.exec(cost.dollars.trim());
+  if (!m) return null;
+  const n = Number(m[1].replace(/,/g, ''));
+  return Number.isFinite(n) && n >= 0 ? Math.round(n * 100000) / 100 : null;
+};
 const reading = async () => {
   if (!input.record || !input.jam) return null;
   const t = await tools.thread.get({ thread_id: input.jam });
-  return { tokens: t.cost.tokens, credits: t.cost.credits ?? Math.round(Number(String(t.cost.dollars).replace(/[^0-9.]/g, '')) * 100000) / 100 };
+  return { tokens: t.cost.tokens, credits: parseCredits(t.cost) };
 };
 const briefText = async (r) => {
   let text = '';
@@ -101,9 +157,13 @@ const briefText = async (r) => {
   }
   return text;
 };
-const roleArgs = (r) => ' --role ' + q(r.role) + (r.name ? ' --name ' + q(r.name) : '');
+const roleArgs = (r) => ' --role ' + q(r.role) + (r.name ? ' --name ' + q(r.name) : '') + (r.slice ? ' --slice ' + r.slice.index + '/' + r.slice.total : '');
 const REASONING = { medium: 'medium', light: 'low' };
-const family = (id) => (typeof id === 'string' && id.includes('/') ? id.slice(0, id.indexOf('/')).toLowerCase() : '');
+const FAMILY_ALIASES = { particle: 'deepseek', 'particle-ai': 'deepseek', moonshotai: 'moonshot', 'meta-llama': 'meta', mistralai: 'mistral', alibaba: 'qwen' };
+const family = (id) => {
+  const prefix = typeof id === 'string' && id.includes('/') ? id.slice(0, id.indexOf('/')).toLowerCase() : '';
+  return FAMILY_ALIASES[prefix] || prefix;
+};
 const DEFAULT_OUTSIDE = { model_id: 'openai/gpt-6.2-sol', reasoning_mode: 'medium' };
 const voiceFile = input.out.replace(/\/+$/, '') + '/voice-models.json';
 let voices = { laneModel: null, readers: {} };
@@ -132,12 +192,19 @@ const familyStop = (readers) => {
   }
   return null;
 };
+const voiceArgs = (m, r) => {
+  if (r.role !== 'outside-voice') return '';
+  const native = m.readers.find((x) => x.role === 'adversarial-native');
+  const nm = voices.laneModel || input.laneModel || (native && modelOf(native) ? modelOf(native).model_id : undefined);
+  const om = modelOf(r);
+  return (om ? ' --outside-model ' + q(om.model_id) + ' --outside-provider host-subagent' : '') + (nm ? ' --native-model ' + q(nm) : '');
+};
 const safe = (s) => s.replace(/[^a-zA-Z0-9._-]/g, '_');
 const UNAVAILABLE = 'unavailable: ';
 const recordUnavailable = async (m, r, why) => {
   const file = m.out + '/out/' + safe(r.reader) + '.unavailable.txt';
-  await tools.capy.write({ path: file, content: 'outside voice (' + modelOf(r).model_id + ') ' + why + '\n' });
-  const c = await sh(bin + ' collect --ledger ' + q(m.ledger) + roleArgs(r) + ' --output ' + q(file) + ' --merged ' + q(m.merged) + ' --manifest ' + q(mf) + ' --unavailable ' + q(why));
+  await put(file, 'outside voice (' + modelOf(r).model_id + ') ' + why + '\n');
+  const c = await sh(bin + ' collect --ledger ' + q(m.ledger) + roleArgs(r) + voiceArgs(m, r) + ' --output ' + q(file) + ' --merged ' + q(m.merged) + ' --manifest ' + q(mf) + ' --unavailable ' + q(why) + ' --host-error');
   if (c.code !== 0) return stop('collect --unavailable ' + r.reader + ' exited ' + c.code + ': ' + c.out.slice(-500));
   lines.push(c.out.trim());
   await mark(r.reader, 'collected', { output: file, error: UNAVAILABLE + why });
@@ -146,7 +213,7 @@ const recordUnavailable = async (m, r, why) => {
 const CYBER = 'refused under cyber_policy';
 const refusal = async (m, r, error) => {
   const file = m.out + '/out/' + safe(r.reader) + '.host-error.txt';
-  await tools.capy.write({ path: file, content: error });
+  await put(file, error);
   const c = await sh(bin + ' retry --manifest ' + q(mf) + ' --reader ' + q(r.reader) + ' --error-file ' + q(file));
   if (c.code !== 0) throw new Error('retry ' + r.reader + ' exited ' + c.code + ': ' + c.out.slice(-500));
   lines.push(...c.out.trim().split('\n'));
@@ -185,18 +252,28 @@ try {
   }
   if (input.stage === 'voices' && !m.readers.some((r) => r.stage === 'voices')) return finish(['VOICES: none (the pass plan lists no Step 11 voice)', 'NEXT: judge']);
   if (input.cwd && !m.readers.some((r) => active.includes(r.stage) && !['planned', 'rendered'].includes(r.state))) {
-    const top = 'if d=$(git rev-parse --show-toplevel 2>&1); then cd "$d" && pwd -P; else case "$d" in *"not a git repository"*) echo NOT_A_CHECKOUT ;; *) echo "$d"; exit 1 ;; esac; fi';
-    const ship = await sh(top);
-    const want = ship.out.trim();
-    if (ship.code !== 0 || want === 'NOT_A_CHECKOUT') return stop('cannot read the checkout input.cwd names (' + input.cwd + '): ' + want.slice(-300));
+    let want = preCheckedWant;
+    if (!want) {
+      const ship = await sh(topCmd);
+      want = ship.out.trim();
+      if (ship.code !== 0 || want === 'NOT_A_CHECKOUT') return stop('cannot read the checkout input.cwd names (' + input.cwd + '): ' + want.slice(-300));
+    }
     const bases = [...new Set([m.diff_base, ...m.readers.filter((r) => active.includes(r.stage)).map((r) => r.diff_base)].filter(Boolean))];
-    const reach = await tools.capy.bash({ command: 'b=none; for c in ' + bases.map(q).join(' ') + '; do git cat-file -e "$c^{commit}" 2>/dev/null && b=$c; done; echo "$b" && echo "$( (' + top + ') 2>&1 | head -n1)" && cd ' + q(want) + ' 2>&1 && ' + top, description: 'Ship review pass ' + input.pass + ' reader reach check', timeout: 300 });
-    const [heldBase, startTop, ...rest] = (reach.output || '').trim().split('\n');
-    const got = rest.join('\n').trim();
-    if (heldBase !== 'none' && startTop !== want) return stop('readers on the shared machine start in ' + startTop + ', not in ' + want + ', the checkout this pass ships, and ' + startTop + ' also holds its diff base ' + heldBase + '; a reader that ran a brief command without its cd would review that checkout\'s diff with no error, so no start token was taken and no reader was dispatched. Start /ship in the shipped checkout: run it from a thread whose working directory is ' + want + ', or one whose working directory holds no checkout of this history');
-    if (reach.exit_code !== 0 || got !== want) return stop('readers on the shared machine cannot reach ' + want + ', the checkout this pass ships: ' + got.slice(-300) + '; no start token was taken and no reader was dispatched. Each brief tells its reader to cd there before anything else, so that path must be readable from the directory readers start in');
+    if (!preCheckedBases || bases.some((b) => !preCheckedBases.has(b))) {
+      const reachErr = await checkReaderReach(want, bases);
+      if (reachErr) {
+        if (!m.readers.some((r) => !['planned', 'rendered'].includes(r.state))) {
+          for (const r of m.readers.filter((x) => x.state === 'rendered' && x.role)) {
+            await sh(bin + ' cancel --ledger ' + q(m.ledger) + roleArgs(r) + ' --reason ' + q('pre-dispatch reader reach check aborted with 0 readers dispatched'));
+          }
+        }
+        return stop(reachErr);
+      }
+    }
   }
-  const starts = input.stage !== 'voices' && m.next === 'fix-check' ? logStart.map((s) => (s.split(' ')[0] === 'review' ? 'review-fix-check' + s.slice(6) : s)) : logStart;
+  const starts = input.stage !== 'voices' && m.next === 'fix-check' ? logStart.map((s) => (s.split(' ')[0] === 'review' ? 'review-fix-check' + s.slice(6) : s)) : [...logStart];
+  const voiceRows = input.stage === 'voices' ? m.readers.filter((r) => r.stage === 'voices' && !r.retry_of && (r.slice ? r.slice.index : 1) === 1 && (r.role === 'adversarial-native' || r.role === 'outside-voice')).length : 0;
+  while (starts.length < voiceRows) starts.push(starts[0]);
   const seen = {};
   for (const s of starts) {
     const nth = (seen[s] = (seen[s] || 0) + 1);
@@ -209,9 +286,15 @@ try {
     if (k.code !== 0) return stop('recording the ' + s + ' start token exited ' + k.code + ': ' + k.out.slice(-500));
     lines.push('REVIEW_LOG_START: ' + s + (nth > 1 ? ' #' + nth : '') + ' token=' + token);
   }
+  const settled = (r) => r.state === 'collected' || (r.state === 'failed' && !!r.superseded_by);
   for (;;) {
-    const failed = m.readers.find((x) => active.includes(x.stage) && x.state === 'failed');
-    if (failed) return stop(failed.reader + ' (subagent ' + failed.path + ') ' + (failed.error || 'failed') + '; its review is incomplete, so the pass cannot certify coverage; restore it with a fresh pass under a new --pass and --out');
+    const failed = m.readers.find((x) => active.includes(x.stage) && x.state === 'failed' && !x.superseded_by);
+    if (failed) {
+      if (/^(?:returned_refusal|pre_dispatch_incompatible)\b/.test(failed.error || '')) {
+        return stop(failed.reader + ' blocked (' + failed.error + '); mandatory review is incomplete (review_complete=false); record the blocked stop with gstack-ship-receipt stop --run <run> --ledger ' + m.ledger + ' and gstack-ship-receipt result');
+      }
+      return stop(failed.reader + ' (subagent ' + failed.path + ') ' + (failed.error || 'failed') + '; its review is incomplete, so the pass cannot certify coverage; restore it with a fresh pass under a new --pass and --out');
+    }
     const list = await tools.subagent.list({});
     const byTitle = (t) => list.tasks.filter((x) => x.title === t);
     const byPath = new Map(list.tasks.map((x) => [x.path, x]));
@@ -234,6 +317,7 @@ try {
       }
       else if (r.state_at && (await now()) - Date.parse(r.state_at) > stuckMs) return stop(r.reader + ' (subagent ' + r.path + ') still queued after ' + Math.round(stuckMs / 60000) + ' minutes; free a subagent slot, then rerun');
     }
+    let blockedRefusal = null;
     for (const r of m.readers.filter((x) => active.includes(x.stage) && x.state === 'created')) {
       const t = byPath.get(r.path);
       if (!t) return stop(r.reader + "'s subagent " + r.path + ' is missing from the subagent list');
@@ -267,10 +351,10 @@ try {
         continue;
       }
       const file = m.out + '/out/' + safe(r.reader) + '.txt';
-      await tools.capy.write({ path: file, content: g.summary });
+      await put(file, g.summary);
       if (ended) {
         const why = (hostError && cyberWhy(hostError)) || t.status + ' before finishing its review';
-        const u = await sh(bin + ' collect --ledger ' + q(m.ledger) + roleArgs(r) + ' --output ' + q(file) + ' --merged ' + q(m.merged) + ' --manifest ' + q(mf) + ' --unavailable ' + q(why));
+        const u = await sh(bin + ' collect --ledger ' + q(m.ledger) + roleArgs(r) + voiceArgs(m, r) + ' --output ' + q(file) + ' --merged ' + q(m.merged) + ' --manifest ' + q(mf) + ' --unavailable ' + q(why));
         if (u.code === 0) {
           if (hostError) await refusal(m, r, hostError);
           lines.push(u.out.trim());
@@ -279,27 +363,50 @@ try {
         }
       }
       const c = await sh(r.prompt_file ? bin + ' mark --manifest ' + q(mf) + ' --reader ' + q(r.reader) + ' --state collected --output ' + q(file)
-        : bin + ' collect --ledger ' + q(m.ledger) + roleArgs(r) + ' --output ' + q(file) + ' --merged ' + q(m.merged) + ' --manifest ' + q(mf));
-      if (c.code !== 0) return stop((r.prompt_file ? 'mark ' : 'collect ') + r.reader + ' exited ' + c.code + ': ' + c.out.slice(-500));
+        : bin + ' collect --ledger ' + q(m.ledger) + roleArgs(r) + voiceArgs(m, r) + ' --output ' + q(file) + ' --merged ' + q(m.merged) + ' --manifest ' + q(mf));
+      if (c.code !== 0) {
+        const isReturnedRefusal = outside && !r.prompt_file && /^COLLECT_NOT_REVIEWED:[^\n]*\bkind=returned_refusal\b/m.test(c.out);
+        if (isReturnedRefusal) {
+          lines.push(c.out.trim());
+          if (/\brefusal_code=cyber_policy_refused\b/.test(c.out)) {
+            await refusal(m, r, g.summary);
+            const afterRetry = await load();
+            const updated = afterRetry.readers.find((x) => x.reader === r.reader);
+            if (updated && updated.superseded_by) { m = afterRetry; continue; }
+          }
+          blockedRefusal ??= { reader: r.reader, out: c.out.trim() };
+          continue;
+        }
+        return stop((r.prompt_file ? 'mark ' : 'collect ') + r.reader + ' exited ' + c.code + ': ' + c.out.slice(-500));
+      }
       if (!r.prompt_file) {
         lines.push(c.out.trim());
-        await mark(r.reader, 'collected', { output: file });
+        const unav = /^COLLECT_UNAVAILABLE:[^\n]*?\breason=("(?:[^"\\]|\\.)*")/m.exec(c.out);
+        const why = unav ? JSON.parse(unav[1]) : null;
+        await mark(r.reader, 'collected', why ? { output: file, error: UNAVAILABLE + why } : { output: file });
       }
     }
+    if (blockedRefusal) {
+      return stop(blockedRefusal.reader + ' returned a policy refusal (review_complete=false); record the blocked stop with gstack-ship-receipt stop --run <run> --ledger ' + m.ledger + ' and gstack-ship-receipt result\n' + blockedRefusal.out.slice(-500));
+    }
     m = await load();
-    for (const s of active.filter((x) => ((m.sweeps || {})[x] || {}).start && !m.sweeps[x].end && m.readers.every((r) => r.stage !== x || r.state === 'collected'))) {
+    for (const s of active.filter((x) => ((m.sweeps || {})[x] || {}).start && !m.sweeps[x].end && m.readers.every((r) => r.stage !== x || settled(r)))) {
       const w = await sh(sweepCmd(s, 'end'));
       lines.push(...w.out.trim().split('\n'));
       if (w.code !== 0) return stop('gstack-review-dispatch sweep --stage ' + s + ' --phase end exited ' + w.code + ' (its lines above say why); nothing a quarantined reader wrote is merged or returned');
       m = await load();
     }
     const spent = Object.keys(m.sweeps || {}).find((s) => m.sweeps[s].attempt > 1 && (m.sweeps[s].end || {}).verdict === 'violation');
-    if (spent) return stop('FETCH_RERUN_SPENT is recorded for stage ' + spent + ', so this pass starts no later stage and returns no reader output; deal with its KEEP paths, then start a fresh pass under a new --pass and --out (docs/troubleshooting.md#fetch-rerun-spent)');
-    const stage = active.find((s) => m.readers.some((r) => r.stage === s && r.state !== 'collected'));
+    if (spent) return stop('FETCH_RERUN_SPENT is recorded for stage ' + spent + ', so this pass starts no later stage and returns no reader output; deal with its KEEP paths, then start a fresh pass under a new --pass and --out (crew/docs/troubleshooting.md#fetch-rerun-spent)');
+    const stage = active.find((s) => m.readers.some((r) => r.stage === s && !settled(r)));
     if (!stage) break;
     if (m.readers.some((r) => r.stage === stage && r.state === 'planned')) {
       const s = await sh(bin + ' stage --manifest ' + q(mf) + ' --stage ' + stage);
-      if (s.code !== 0) return stop('stage ' + stage + ' exited ' + s.code + ': ' + s.out.slice(-800));
+      if (s.code !== 0) {
+        const esc = capLines(s.out);
+        if (esc.length) { lines.push(...esc); return stop('PR_ROUND_CAP: stage ' + stage + ' refused by branch review round cap or ambiguous unconsumed review start'); }
+        return stop('stage ' + stage + ' exited ' + s.code + ': ' + s.out.slice(-800));
+      }
       lines.push(...s.out.trim().split('\n'));
       m = await load();
     }
@@ -315,7 +422,7 @@ try {
       const model = modelOf(r);
       const text = await briefText(r);
       const sent = m.out + '/sent/' + safe(r.reader) + '.txt';
-      await tools.capy.write({ path: sent, content: text });
+      await put(sent, text);
       if (!r.prompt_file) {
         const s = await sh(bin + ' sent --ledger ' + q(m.ledger) + roleArgs(r) + ' --sent ' + q(sent));
         if (s.code !== 0) return stop(s.out.trim());
@@ -323,12 +430,12 @@ try {
       }
       if (!m[beforeKey]) {
         const b = await reading();
-        if (b) { await sh(bin + ' mark --manifest ' + q(mf) + ' --before ' + b.tokens + ',' + b.credits + (beforeKey === 'before_voices' ? ' --voices' : '')); m[beforeKey] = b; }
+        if (b) { await sh(bin + ' mark --manifest ' + q(mf) + ' --before ' + b.tokens + ',' + (b.credits ?? -1) + (beforeKey === 'before_voices' ? ' --voices' : '')); m[beforeKey] = b; }
       }
-      if (r.role === 'outside-voice') lines.push(outsideNote(r, r.retry_of ? 'as R95 retries ' + r.retry_of + ' after its cyber_policy refusal' : r.model || (input.models || {})['outside-voice'] ? 'given' : 'default for an anthropic lane'));
+      if (r.role === 'outside-voice') lines.push(outsideNote(r, r.retry_of ? 'retrying ' + r.retry_of + ' after its cyber_policy refusal' : r.model || (input.models || {})['outside-voice'] ? 'given' : 'default for an anthropic lane'));
       if (r.stage === 'voices') {
         voices = { laneModel: voices.laneModel || input.laneModel || null, readers: { ...voices.readers, [r.reader]: model || null } };
-        await tools.capy.write({ path: voiceFile, content: JSON.stringify(voices) });
+        await put(voiceFile, JSON.stringify(voices));
       }
       await mark(r.reader, 'intent', {});
       const res = await tools.subagent.create({ tasks: [{ title: r.title, prompt: text }], start: { machine: 'shared', ...(model ? { model } : {}) } });
@@ -339,7 +446,7 @@ try {
     }
     m = await load();
     if ((await now()) + tick >= deadline) {
-      const open = m.readers.filter((r) => active.includes(r.stage) && r.state !== 'collected');
+      const open = m.readers.filter((r) => active.includes(r.stage) && !settled(r));
       return await withParts([...open.map((r) => 'RUNNING: ' + r.reader + ' state=' + r.state + (r.path ? ' path=' + r.path : '')), 'NEXT: poll (run this same program again now; it resumes from the manifest)']);
     }
     await sleep(tick);
@@ -350,7 +457,13 @@ try {
   let noteExit = 0;
   const before = m[beforeKey];
   if (after && before && input.record && input.step) {
-    const n = await sh('gstack-ship-budget note --step ' + q(input.step) + ' --reading ' + after.tokens + ' --credits ' + after.credits + ' --record ' + q(input.record) + ' --dispatched-at ' + before.tokens + ' --dispatched-credits ' + before.credits + ' --readers ' + ran.length);
+    const hasBeforeCredits = typeof before.credits === 'number' && Number.isFinite(before.credits) && before.credits >= 0;
+    const n = await sh('gstack-ship-budget note --step ' + q(input.step) + ' --reading ' + after.tokens
+      + (after.credits !== null ? ' --credits ' + after.credits : '')
+      + ' --record ' + q(input.record)
+      + ' --dispatched-at ' + before.tokens
+      + (after.credits !== null && hasBeforeCredits ? ' --dispatched-credits ' + before.credits : '')
+      + ' --readers ' + ran.length);
     lines.push(n.out.trim());
     noteExit = n.code;
   }

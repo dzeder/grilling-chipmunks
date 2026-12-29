@@ -48,12 +48,12 @@ export const SEGMENTS: Record<string, string> = { '1': '22', '9': '11.5', '12': 
 export const DEFAULT_TAIL = 2_000_000;
 /**
  * The cap an observe-mode /ship run metering its own counter (its thread's own jam, --reading-from own, or a task row) gets when it names none:
- * R70's stop-and-look line, 50M since Capy's token counts read about half from 2026-11-15 (it was 100M). Single-run /ship
+ * R70's stop-and-look line, 50M since Capy's token counts read about half from 2026-11-15 (it was 100M). Single-run /gstack-ship
  * subagent rows on 2026-11-03, on the old count (GSTA crew and FOUN-4/14/71, n=9): p50 64M, p90 92M; the one past 100M
  * (485M) was a subagent reused for five runs.
  */
 export const SUBAGENT_DEFAULT_CAP = 50_000_000;
-const DIFF_REVIEW_STEP: Record<string, string> = { review: '9', 'review-fix-check': '9', 'design-review-lite': '9', 'adversarial-review': '11', 'codex-review': '11' };
+const DIFF_REVIEW_STEP: Record<string, string> = { review: '9', 'review-fix-check': '9', 'design-review-lite': '9', 'adversarial-review': '11', 'edge-case-audit': '11', 'codex-review': '11' };
 
 export type MeterKind = 'capy' | 'claude' | 'estimate';
 export interface MeterContract { version: 1; meter: MeterKind; unit: string; host_field: string; scope: 'thread' | 'session' | 'run'; descendants: boolean }
@@ -108,6 +108,10 @@ export interface Ledger {
   checkout?: string; owner?: RunOwner;
   /** Where the 100-minute clock starts (lib/ship-clock.ts): created_at, or the resume after a time stop. */
   clock_from?: string;
+  /** The run a later start on the same record opened instead of re-attaching this one (GST-4109); resume clears it. */
+  superseded_by?: string;
+  /** The /ship run id whose preflight opened the checkout's run record right after this ledger's start (GST-4132, lib/ship-run-live.ts bindPreflightLedger). */
+  ship_run?: string;
 }
 
 /** A refusal: exit 2 for usage and validation (stderr), exit 3 for a stop. */
@@ -129,13 +133,41 @@ export function parseStep(raw: string | undefined, flag = '--step'): string {
   throw usageError(`${flag} '${raw ?? ''}' is not a ship step id; valid: ${SHIP_STEPS.join(', ')}; fix: use a step number from ship/SKILL.md.tmpl`);
 }
 
-export type Next = { kind: 'step'; step: string } | { kind: 'dispatch'; roles: string[] };
+export function canonicalStep(raw: string | undefined): string | null {
+  if (!raw) return null;
+  for (let cur = raw; ;) {
+    if ((SHIP_STEPS as readonly string[]).includes(cur)) return cur;
+    const parent = cur.replace(/\.\d+$/, '');
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+export function nextShipStep(step: string): string | null {
+  const i = SHIP_STEPS.indexOf(step as any);
+  if (i < 0) throw usageError(`step '${step}' is not a ship step id; valid: ${SHIP_STEPS.join(', ')}`);
+  return i + 1 < SHIP_STEPS.length ? SHIP_STEPS[i + 1]! : null;
+}
+
+export function shipStepSlice(from: string, to: string): readonly string[] {
+  const i = SHIP_STEPS.indexOf(from as any), j = SHIP_STEPS.indexOf(to as any);
+  if (i < 0) throw usageError(`step '${from}' is not a ship step id; valid: ${SHIP_STEPS.join(', ')}`);
+  if (j < 0) throw usageError(`step '${to}' is not a ship step id; valid: ${SHIP_STEPS.join(', ')}`);
+  return i > j ? [] : SHIP_STEPS.slice(i, j + 1);
+}
+
+export type Next = { kind: 'step'; step: string } | { kind: 'dispatch'; roles: string[]; entries?: string[] };
+/**
+ * `--next <step>` or `dispatch:<roles>`; `role*k` stands for the k slice readers of one sliced reader (lib/review-slices.ts), each
+ * priced and reserved as one reader. `entries` keeps the listed items when one is sliced, so admission never splits a slice set.
+ */
 export function parseNext(raw: string | undefined): Next {
   if (raw?.startsWith('dispatch:')) {
-    const roles = raw.slice('dispatch:'.length).split(',').filter(Boolean);
+    const entries = raw.slice('dispatch:'.length).split(',').filter(Boolean);
+    const roles = entries.flatMap(r => { const m = /^(.+)\*([1-8])$/.exec(r); return m ? Array<string>(Number(m[2])).fill(m[1]!) : [r]; });
     const bad = roles.filter(r => !(DISPATCH_ROLES as readonly string[]).includes(r));
-    if (roles.length === 0 || bad.length) throw usageError(`--next '${raw}' names unknown roles (${bad.join(', ') || 'none given'}); valid: ${DISPATCH_ROLES.join(', ')}; fix: list the plan's roles, e.g. dispatch:specialist,red-team`);
-    return { kind: 'dispatch', roles };
+    if (roles.length === 0 || bad.length) throw usageError(`--next '${raw}' names unknown roles (${bad.join(', ') || 'none given'}); valid: ${DISPATCH_ROLES.join(', ')}, each optionally *<slices 1-8> for a reader gstack-review-dispatch pass sliced into that many slice readers; fix: list the plan's roles, e.g. dispatch:specialist,red-team or dispatch:specialist,adversarial-native*3`);
+    return { kind: 'dispatch', roles, ...(roles.length !== entries.length ? { entries } : {}) };
   }
   return { kind: 'step', step: parseStep(raw, '--next') };
 }
@@ -244,7 +276,7 @@ export function projector(l: Ledger, cal: Calibration = loadCalibration(l.calibr
     const prior = projection(cal, unit, next);
     return { prior, tokens: scale(prior, step) };
   };
-  const segment = (from: string, to: string) => SHIP_STEPS.slice(SHIP_STEPS.indexOf(from as any), SHIP_STEPS.indexOf(to as any) + 1)
+  const segment = (from: string, to: string) => shipStepSlice(from, to)
     .reduce((sum, s) => sum + project({ kind: 'step', step: s }).tokens + (cal.segment_dispatches[s] ?? 0) * project({ kind: 'dispatch', roles: ['specialist'] }).tokens, 0);
   const label = (f: number | null) => (f === null ? 'prior' : f.toFixed(3));
   return { project, segment, reader, reserve: (l.tail_explicit ? l.tail : scale(l.tail, step)) + l.stop_overhead, label: `step:${label(step)},dispatch:${label(dispatch)}${perCall === null ? '' : `,call:${perCall}`}`, floor };
@@ -306,9 +338,8 @@ export function measureSettled(l: Ledger, stepChange = true): string[] {
 
 /** Steps from..to inclusive plus their usual reviewer batches at the prior: a child's segment estimate. */
 export function segmentEstimate(cal: Calibration, unit: string, from: string, to: string): number {
-  const i = SHIP_STEPS.indexOf(from as any), j = SHIP_STEPS.indexOf(to as any);
   const k = unitConstants(cal, unit);
-  return SHIP_STEPS.slice(i, j + 1).reduce((sum, s) => sum + stepProjection(cal, unit, s) + (cal.segment_dispatches[s] ?? 0) * k.per_dispatch, 0);
+  return shipStepSlice(from, to).reduce((sum, s) => sum + stepProjection(cal, unit, s) + (cal.segment_dispatches[s] ?? 0) * k.per_dispatch, 0);
 }
 
 /**
@@ -326,8 +357,7 @@ export const SMALL_RUN_SEGMENT = CHILD_FIXED_COST / 0.375;
 export const SMALL_RUN_CALL = 250_000;
 
 export function smallRunSegment(cal: Calibration, from: string, to: string, call: number | null): number {
-  const steps = SHIP_STEPS.slice(SHIP_STEPS.indexOf(from as any), SHIP_STEPS.indexOf(to as any) + 1);
-  return steps.reduce((n, s) => n + stepCalls(cal, s), 0) * (call ?? SMALL_RUN_CALL);
+  return shipStepSlice(from, to).reduce((n, s) => n + stepCalls(cal, s), 0) * (call ?? SMALL_RUN_CALL);
 }
 
 /** The SMALL_RUN line when a segment boundary should continue instead of delegating; null keeps the delegate rule. */
@@ -365,7 +395,7 @@ function writePrivate(file: string, text: string): void {
 
 export function writeLedger(ledger: Ledger, env: NodeJS.ProcessEnv = process.env): void {
   writePrivate(ledger.file, JSON.stringify(ledger, null, 2) + '\n');
-  if (ledger.record) writeRecordBlock(ledger.record, ledger);
+  if (ledger.record && !ledger.superseded_by) writeRecordBlock(ledger.record, ledger);
   mirrorRun(ledger, env);
 }
 

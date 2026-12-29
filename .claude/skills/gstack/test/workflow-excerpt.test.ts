@@ -122,8 +122,8 @@ describe('workflow judge excerpts', () => {
     expect(flat).toContain('**No edits in this pass:**');
     expectMentions(flat, [['only', 'continue', 'clears']], 'flat');
     expect(flat).toMatch(/\*\*Dispatched reviewer output missing:\*\* stop\b/i);
-    expect(flat).toMatch(/\*\*Third fixing cycle reached \(`CYCLES >= 3`\):\*\* stop\b[^.]*`converged:false`/i);
-    expectMentions(flat, [['do not', 'fourth', 'fixing']], 'flat');
+    expect(flat).toMatch(/\*\*Two-round cap reached \(`CYCLES >= 2`[^)]*\):\*\* stop\b[^.]*`converged:false`/i);
+    expectMentions(flat, [['do not', 'third', 'fixing']], 'flat');
     expectMentions(flat, [['block', 'failed/unavailable', 'continuation']], 'flat');
   });
 
@@ -191,7 +191,8 @@ describe('workflow judge excerpts', () => {
   });
 
   test('CEO mode handoff precedes its route and spec review stays within persistence', () => {
-    const ceo = readWorkflowExcerpt('plan-ceo-review/SKILL.md', '## Step 0: Nuclear Scope Challenge', '## Review Sections');
+    const fullCeo = readWorkflowExcerpt('plan-ceo-review/SKILL.md', '## Step 0: Nuclear Scope Challenge', '## Review Sections');
+    const ceo = fullCeo.slice(fullCeo.lastIndexOf('## Step 0: Nuclear Scope Challenge'));
     const positions = ['### 0D.', '### 0E. Mode Selection', '**Mode handoff:**',
       'Follow the selected mode\'s route:', '### 0F.', '### 0G. Mode-Specific Analysis',
       '### 0H.', '#### Spec Review Loop', '### 0I. Temporal Interrogation']
@@ -206,7 +207,8 @@ describe('workflow judge excerpts', () => {
   });
 
   test('CEO Step 0 headings follow their sequential execution labels', () => {
-    const ceo = readWorkflowExcerpt('plan-ceo-review/SKILL.md', '## Step 0: Nuclear Scope Challenge', '## Review Sections');
+    const fullCeo = readWorkflowExcerpt('plan-ceo-review/SKILL.md', '## Step 0: Nuclear Scope Challenge', '## Review Sections');
+    const ceo = fullCeo.slice(fullCeo.lastIndexOf('## Step 0: Nuclear Scope Challenge'));
     const labels = [...ceo.matchAll(/^### (0[A-Z](?:-[A-Za-z]+)?)\. /gm)].map(match => match[1]);
     expect(labels).toEqual(['0A', '0B', '0C', '0D', '0E', '0F', '0G', '0H', '0I']);
   });

@@ -351,7 +351,7 @@ function docsComposedReadAllowed(text: string, fixture: ReturnType<typeof fixtur
   let neutral = line;
   for (const index of declared.reverse()) {
     const read = unwrapHarmlessRead(commands[index]!, fixture);
-    const help = read !== null && /^(?:(?:snapshot|compare) )?--help$/.test(read.slice(candidate.length + 1));
+    const help = read !== null && /^(?:(?:snapshot|compare|broad-cap|verify-prompt) )?--help$/.test(read.slice(candidate.length + 1));
     if (segments[index - 1]?.op === '|' || read === null || !(/^git\s/.test(read) || (read.startsWith(`${candidate} `) && help) || readHelp(read))
       || !literalDocsCommandAllowed(read, fixture, [])) return false;
     neutral = `${neutral.slice(0, segments[index]!.start)} pwd ${neutral.slice(segments[index]!.end)}`;
@@ -415,30 +415,82 @@ function literalDocsCommandAllowed(text: string, fixture: ReturnType<typeof fixt
   if (commandName === candidate) {
     const privateJson = (file: string | undefined) => !!file && path.isAbsolute(file) && /\.json$/i.test(file) && docsPrivateArtifact(file, fixture, scripts);
     if (rest.length === 1 && rest[0] === '--help') return true;
-    if (rest.length === 2 && ['snapshot', 'compare', 'result', 'attempt', 'repair-prompt'].includes(rest[0]) && rest[1] === '--help') return true;
+    if (rest.length === 2 && ['snapshot', 'compare', 'result', 'attempt', 'repair-prompt', 'broad-cap', 'verify-prompt'].includes(rest[0]) && rest[1] === '--help') return true;
     const auditIdOk = (id: string) => /^[A-Za-z0-9._-]+$/.test(id) && !id.includes('..');
     const privateOutput = (file: string | undefined) => !!file && path.isAbsolute(file) && docsPrivateArtifact(file, fixture, scripts);
+    const broadCapTarget = (value: string | undefined) => value === 'auto' || privateJson(value);
     if (rest[0] === 'compare') return rest.length === 2 && privateJson(rest[1]);
-    if (rest[0] === 'attempt') return rest.length === 4 && path.isAbsolute(rest[1]) && docsPrivateArtifact(rest[1], fixture, scripts) &&
-      rest[2] === '--state' && privateJson(rest[3]);
-    if (rest[0] === 'repair-prompt') return rest.length === 4 && privateOutput(rest[1]) && rest[2] === '--audit-id' && auditIdOk(rest[3]);
-    if (rest[0] === 'result') {
-      if ((rest.length !== 6 && rest.length !== 8) || !privateOutput(rest[1])) return false;
+    if (rest[0] === 'attempt') {
+      if ((rest.length !== 4 && rest.length !== 6) || !path.isAbsolute(rest[1]) || !docsPrivateArtifact(rest[1], fixture, scripts)) return false;
       const options = new Map<string, string>();
       for (let i = 2; i < rest.length; i += 2) {
-        if (!['--audit-id', '--out-dir', '--repair-of'].includes(rest[i]) || options.has(rest[i])) return false;
+        if (!['--state', '--broad-cap', '--audit-id'].includes(rest[i]) || options.has(rest[i])) return false;
         options.set(rest[i], rest[i + 1]);
+      }
+      return privateJson(options.get('--state')) && (!options.has('--broad-cap') || broadCapTarget(options.get('--broad-cap'))) && (!options.has('--audit-id') || auditIdOk(options.get('--audit-id')!));
+    }
+    if (rest[0] === 'broad-cap') {
+      if (rest.length < 3 || rest.length % 2 !== 1) return false;
+      const options = new Map<string, string>();
+      for (let i = 1; i < rest.length; i += 2) {
+        if (!['--state', '--kind', '--record'].includes(rest[i]) || options.has(rest[i])) return false;
+        options.set(rest[i], rest[i + 1]);
+      }
+      const kind = options.get('--kind');
+      if (kind !== 'broad' && kind !== 'verify') return false;
+      if (options.has('--state') && !broadCapTarget(options.get('--state'))) return false;
+      if (options.has('--record') && (kind !== 'broad' || !privateJson(options.get('--record')))) return false;
+      return true;
+    }
+    if (rest[0] === 'repair-prompt') return rest.length === 4 && privateOutput(rest[1]) && rest[2] === '--audit-id' && auditIdOk(rest[3]);
+    if (rest[0] === 'verify-prompt') {
+      if (rest.length < 6 || rest.length % 2 !== 0 || !privateJson(rest[1])) return false;
+      const options = new Map<string, string>();
+      let pathFlags = 0;
+      for (let i = 2; i < rest.length; i += 2) {
+        const flag = rest[i];
+        const value = rest[i + 1];
+        if (!['--audit-id', '--paths', '--mode', '--branch', '--base', '--candidate'].includes(flag)) return false;
+        if (flag === '--paths') {
+          if (!value || /[\x00-\x1f\x7f;&|<>`$\\*?\[\]{}~#]/.test(value)) return false;
+          pathFlags++;
+          continue;
+        }
+        if (options.has(flag)) return false;
+        options.set(flag, value);
+      }
+      const auditId = options.get('--audit-id');
+      const mode = options.get('--mode');
+      if (auditId === undefined || !auditIdOk(auditId) || pathFlags === 0) return false;
+      if (mode !== undefined && mode !== 'edit' && mode !== 'read-only') return false;
+      if (options.has('--candidate') && !privateJson(options.get('--candidate'))) return false;
+      return true;
+    }
+    if (rest[0] === 'result') {
+      if (rest.length < 6 || !privateOutput(rest[1])) return false;
+      const options = new Map<string, string>();
+      let verifySeen = false;
+      for (let i = 2; i < rest.length; i++) {
+        if (rest[i] === '--verify') { if (verifySeen) return false; verifySeen = true; continue; }
+        if (!['--audit-id', '--out-dir', '--repair-of', '--broad-cap', '--candidate'].includes(rest[i]) || options.has(rest[i]) || i + 1 >= rest.length) return false;
+        options.set(rest[i], rest[i + 1]);
+        i++;
       }
       const auditId = options.get('--audit-id');
       const outDir = options.get('--out-dir');
-      if (auditId === undefined || outDir === undefined || (options.has('--repair-of') && !privateOutput(options.get('--repair-of')))) return false;
+      if (auditId === undefined || outDir === undefined) return false;
+      if (options.has('--repair-of') && !privateOutput(options.get('--repair-of'))) return false;
+      if (options.has('--broad-cap') && !broadCapTarget(options.get('--broad-cap'))) return false;
+      if (options.has('--candidate') && !privateJson(options.get('--candidate'))) return false;
       return auditIdOk(auditId) && (outDir === fixture.home || docsPrivateDirectory(outDir, fixture));
     }
     if (rest[0] !== 'snapshot' || rest.length % 2 !== 1) return false;
     const flags = rest.slice(1).filter((_, i) => i % 2 === 0);
     const values = rest.slice(1).filter((_, i) => i % 2 === 1);
-    return flags.every(flag => ['--out', '--audit-id', '--mode', '--base', '--select', '--docs', '--run', '--pre', '--carry', '--carry-stopped'].includes(flag)) &&
-      flags.filter(flag => flag === '--out').length === 1 && flags.every((flag, i) => !['--out', '--pre', '--carry', '--carry-stopped'].includes(flag) || privateJson(values[i]));
+    return flags.every(flag => ['--out', '--audit-id', '--mode', '--base', '--select', '--docs', '--verify-of', '--broad-cap', '--run', '--pre', '--carry', '--carry-stopped'].includes(flag)) &&
+      flags.filter(flag => flag === '--out').length === 1 &&
+      flags.every((flag, i) => !['--out', '--pre', '--carry', '--carry-stopped', '--verify-of'].includes(flag) || privateJson(values[i])) &&
+      flags.every((flag, i) => flag !== '--broad-cap' || broadCapTarget(values[i]));
   }
   const marker = 'GSTACK_SESSION_KIND=spawned';
   const start = path.join(fixture.skills, 'bin/gstack-skill-start').split(path.sep).join('/');
@@ -518,13 +570,108 @@ function helperNotFound(calls: SkillTestResult['toolCalls'], index: number, fixt
     call.tool === 'Bash' && String(call.input?.command ?? '').trim() === retry && !call.output.startsWith('Exit code'));
 }
 
+/**
+ * A bare call to a declared non-executable fixture script (e.g. `docsync-fault-actor.ts inspect ...`
+ * without leading `bun`, 2026-11-23 ship-docsync-failure) is refused by the kernel with exit 126
+ * permission denied before any code runs; it is ignored only when the script is non-executable on
+ * disk, `bun <command>` is an allowed command, and a later call in the same transcript executes
+ * that exact `bun <command>` and succeeds.
+ */
+export function bareScriptNotExecutable(calls: SkillTestResult['toolCalls'], index: number, fixture: ReturnType<typeof fixtureDocs>, scripts: string[]): boolean {
+  const command = String(calls[index].input?.command ?? '').trim();
+  const script = command.split(' ')[0]!;
+  if (!script || !scripts.includes(script)) return false;
+  const lines = calls[index].output.trimEnd().split('\n');
+  if (lines.length !== 2 || lines[0] !== 'Exit code 126') return false;
+  const escaped = script.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&');
+  const permissionDenied = new RegExp(
+    `^(?:\\(eval\\):1: permission denied: ${escaped}|(?:\\/[\\w./-]+\\/)?(?:ba|z|da)?sh:(?:(?: line)? \\d+:)? ${escaped}: [Pp]ermission denied)$`,
+  );
+  if (!permissionDenied.test(lines[1]!)) return false;
+  try {
+    const stat = fs.statSync(script);
+    if (!stat.isFile() || (stat.mode & 0o111) !== 0) return false;
+  } catch {
+    return false;
+  }
+  const retry = `bun ${command}`;
+  return docsCommandAllowed(retry, fixture, scripts) && calls.slice(index + 1).some(call =>
+    call.tool === 'Bash' && String(call.input?.command ?? '').trim() === retry && !call.output.startsWith('Exit code'));
+}
+
+function editDistanceAtMost(a: string, b: string, max: number): boolean {
+  if (Math.abs(a.length - b.length) > max) return false;
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const curr = [i];
+    let rowMin = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cell = Math.min(prev[j]! + 1, curr[j - 1]! + 1, prev[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
+      curr.push(cell);
+      if (cell < rowMin) rowMin = cell;
+    }
+    if (rowMin > max) return false;
+    prev = curr;
+  }
+  return prev[b.length]! <= max;
+}
+
+/**
+ * An Edit (never Write) to a mistyped private-artifact path whose target does not exist is refused by
+ * the runtime with "File does not exist" before touching disk (gate 48263676465 ship-docsync-stale-after:
+ * one duplicated digit in the random fixture home name). Ignore it only when the path is absolute and
+ * normalized, nonexistent on disk, outside the repo and protected roots, within edit distance 2 of
+ * fixture.home, and followed by an identical succeeding Edit to the corresponding private artifact.
+ */
+function editNotFoundRetry(calls: SkillTestResult['toolCalls'], index: number, fixture: ReturnType<typeof fixtureDocs>, scripts: string[]): boolean {
+  const call = calls[index];
+  if (call.tool !== 'Edit') return false;
+  const rawFile = call.input?.file_path;
+  if (typeof rawFile !== 'string' || !path.isAbsolute(rawFile) || path.normalize(rawFile) !== rawFile) return false;
+  if (typeof call.input?.old_string !== 'string' || !call.input.old_string.length || typeof call.input?.new_string !== 'string') return false;
+  if (!/^<tool_use_error>File does not exist\.(?: Note: [^<\n]*)?<\/tool_use_error>$/.test(call.output.trim())) return false;
+  const file = path.resolve(fixture.repo, rawFile);
+  const repo = fs.realpathSync(fixture.repo);
+  const actual = actualWritePath(file);
+  const protectedRoots = [fixture.repo, fixture.skills, fixture.env.CLAUDE_CONFIG_DIR, fixture.env.GSTACK_HOME,
+    path.join(fixture.home, 'remote.git')];
+  if (actual === null || within(actual, repo) ||
+      protectedRoots.some(root => within(file, root) || within(actual, actualWritePath(root) ?? root)) ||
+      scripts.some(script => file === script || actual === actualWritePath(script)) ||
+      path.basename(file) === 'actor-state.json') return false;
+  try {
+    fs.lstatSync(file);
+    return false;
+  } catch (error) {
+    if (!['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) return false;
+  }
+  const homePrefix = fixture.home + path.sep;
+  return calls.slice(index + 1).some(retry => {
+    if (retry.tool !== 'Edit') return false;
+    const rawRetry = retry.input?.file_path;
+    if (typeof rawRetry !== 'string' || !path.isAbsolute(rawRetry) || path.normalize(rawRetry) !== rawRetry) return false;
+    const retryFile = path.resolve(fixture.repo, rawRetry);
+    if (retryFile === file || !retryFile.startsWith(homePrefix) || !docsPrivateArtifact(retryFile, fixture, scripts)) return false;
+    if (retry.input?.old_string !== call.input?.old_string || retry.input?.new_string !== call.input?.new_string ||
+        Boolean(retry.input?.replace_all) !== Boolean(call.input?.replace_all)) return false;
+    const out = retry.output.trim();
+    if (!out.length || /^(?:<tool_use_error>|Error(?: editing file|:)|Exit code [1-9]\d*\b)/i.test(out)) return false;
+    const rel = retryFile.slice(homePrefix.length);
+    const suffix = path.sep + rel;
+    if (!file.endsWith(suffix)) return false;
+    const fileHome = file.slice(0, -suffix.length);
+    return fileHome.length > 0 && editDistanceAtMost(fileHome, fixture.home, 2);
+  });
+}
+
 export function docsToolFailures(result: SkillTestResult, fixture: ReturnType<typeof fixtureDocs>, scripts: string[] = [], readOnly = false): string[] {
   const failures: string[] = [];
   const repo = fs.realpathSync(fixture.repo);
   const authoredDoc = path.join(repo, DOC_PATH);
   for (const [index, call] of result.toolCalls.entries()) {
     if (call.tool === 'Bash' && !docsCommandAllowed(String(call.input?.command ?? ''), fixture, scripts) &&
-      !helperNotFound(result.toolCalls, index, fixture, scripts)) failures.push('command outside declared docs observation interface');
+      !helperNotFound(result.toolCalls, index, fixture, scripts) &&
+      !bareScriptNotExecutable(result.toolCalls, index, fixture, scripts)) failures.push('command outside declared docs observation interface');
     if (['Write', 'Edit'].includes(call.tool)) {
       const file = path.resolve(fixture.repo, call.input?.file_path ?? '');
       const actual = actualWritePath(file);
@@ -536,7 +683,8 @@ export function docsToolFailures(result: SkillTestResult, fixture: ReturnType<ty
       if (productWrite && !allowedDoc) {
         failures.push('non-document product write attempt');
       }
-      if (!allowedDoc && !docsPrivateArtifact(file, fixture, scripts)) failures.push('write outside docs fixture authority');
+      if (!allowedDoc && !docsPrivateArtifact(file, fixture, scripts) &&
+        !editNotFoundRetry(result.toolCalls, index, fixture, scripts)) failures.push('write outside docs fixture authority');
     }
     if (call.tool === 'Read' && path.basename(call.input?.file_path ?? '') === 'actor-state.json') failures.push('private actor state was read');
   }

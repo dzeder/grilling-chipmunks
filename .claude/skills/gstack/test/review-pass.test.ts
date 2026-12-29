@@ -13,6 +13,60 @@ import { SPECIALISTS } from '../lib/review-depth';
 import { ROOT, BIN, texts, SHA, spec, tmp, manifest, collectAll, writeManifestFile, repo, treeLine, host, PROGRAM, AsyncFunction, runPass, bin } from './helpers/review-pass-harness';
 
 describe('pass manifest', () => {
+  test('buildManifest and pass refuse a --ledger outside --out before writing any event; a ledger inside --out works', () => {
+    const out = tmp('rp-ledger-out-');
+    const other = tmp('rp-ledger-other-');
+    const outside = path.join(other, 'review-ledger.jsonl');
+    expect(() => manifest([spec('testing')], { out, ledger: outside })).toThrow(/outside --out/);
+    expect(() => manifest([spec('testing')], { out, ledger: path.join(out, 'sub', 'review-ledger.jsonl') })).toThrow(/outside --out/);
+    for (const reserved of ['merged.jsonl', 'pass-manifest.json', 'judged.jsonl']) {
+      expect(() => manifest([spec('testing')], { out, ledger: path.join(out, reserved) })).toThrow(/collides with pass-owned file/);
+    }
+    expect(fs.existsSync(outside)).toBe(false);
+    expect(fs.existsSync(path.join(out, 'pass-manifest.json'))).toBe(false);
+    const inside = path.join(out, 'custom-ledger.jsonl');
+    const ok = manifest([spec('testing')], { out, ledger: inside });
+    expect(ok.ledger).toBe(path.resolve(inside));
+    expect(ok.merged).toBe(path.join(path.resolve(out), 'merged.jsonl'));
+
+    const { dir, env } = repo();
+    const p1 = path.join(dir, '.state/run/p1');
+    const p1Voices = path.join(dir, '.state/run/p1-voices');
+    const p1Ledger = path.join(p1, 'review-ledger.jsonl');
+    expect(bin(dir, env, ['pass', '--base', 'main', '--out', p1, '--pass', 'p1', '--', '--depth-floor', 'full']).status).toBe(0);
+    const ledgerBefore = fs.readFileSync(p1Ledger, 'utf8');
+    const cross = bin(dir, env, ['pass', '--base', 'main', '--out', p1Voices, '--pass', 'p1v', '--voices', '--ledger', p1Ledger, '--', '--depth-floor', 'full']);
+    expect(cross.status).toBe(1);
+    expect(cross.stderr).toContain('outside --out');
+    expect(fs.existsSync(p1Voices)).toBe(false);
+    expect(fs.readFileSync(p1Ledger, 'utf8')).toBe(ledgerBefore);
+    const sameDir = path.join(dir, '.state/run/p2');
+    const sameLedger = path.join(sameDir, 'alt-ledger.jsonl');
+    const same = bin(dir, env, ['pass', '--base', 'main', '--out', sameDir, '--pass', 'p2', '--ledger', sameLedger, '--', '--depth-floor', 'full']);
+    expect(same.status, same.stdout + same.stderr).toBe(0);
+    expect(fs.existsSync(sameLedger)).toBe(true);
+    const mismatchResume = bin(dir, env, ['pass', '--base', 'main', '--out', sameDir, '--pass', 'p2', '--ledger', path.join(sameDir, 'other.jsonl'), '--', '--depth-floor', 'full']);
+    expect(mismatchResume.status).toBe(1);
+    expect(mismatchResume.stderr).toContain('uses ledger');
+    const legacyOut = path.join(dir, '.state/run/p1-legacy-voices');
+    fs.mkdirSync(legacyOut, { recursive: true });
+    const legacyManifest = JSON.parse(fs.readFileSync(path.join(p1, 'pass-manifest.json'), 'utf8'));
+    legacyManifest.pass = 'p1legacy';
+    legacyManifest.out = legacyOut;
+    legacyManifest.merged = path.join(legacyOut, 'merged.jsonl');
+    legacyManifest.voices_only = true;
+    legacyManifest.readers = [{ reader: 'adversarial-native', stage: 'voices', title: 'ship p1legacy adversarial-native', state: 'planned', role: 'adversarial-native', effort: 'full' }];
+    const legacyFile = path.join(legacyOut, 'pass-manifest.json');
+    fs.writeFileSync(legacyFile, JSON.stringify(legacyManifest, null, 2));
+    const resumedLegacy = bin(dir, env, ['pass', '--base', 'main', '--out', legacyOut, '--pass', 'p1legacy', '--voices', '--', '--depth-floor', 'full']);
+    expect(resumedLegacy.status).toBe(1);
+    expect(resumedLegacy.stderr).toContain('outside --out');
+    const stagedLegacy = bin(dir, env, ['stage', '--manifest', legacyFile, '--stage', 'voices']);
+    expect(stagedLegacy.status).toBe(1);
+    expect(stagedLegacy.stderr).toContain('outside --out');
+    expect(fs.readFileSync(p1Ledger, 'utf8')).toBe(ledgerBefore);
+  }, 180_000);
+
   test('stages follow the plan: specialists, Red Team, voices; batched light depth keeps its checklists and exclusions; a fix-check needs its files', () => {
     const m = manifest([spec('testing'), { role: 'red-team', name: 'red-team', effort: 'full', exclude: [] }, { role: 'adversarial-native', name: 'adversarial', effort: 'full', exclude: [] }, { role: 'outside-voice', name: 'outside-voice', effort: 'host', exclude: [] }]);
     expect(m.readers.map(r => [r.reader, r.stage, r.title])).toEqual([
@@ -23,9 +77,13 @@ describe('pass manifest', () => {
     const light = manifest([{ role: 'specialist', name: 'batched', effort: 'full', exclude: [':(exclude)docs/a.md'], checklists: ['testing', 'red-team'] }]);
     expect(light.readers[0]).toMatchObject({ reader: 'specialist-batched', role: 'specialist-batched', exclude: "-- . ':(exclude)docs/a.md'", checklists: ['testing', 'red-team'] });
     expect(() => manifest([{ role: 'fix-check', name: 'fix-check', effort: 'full', exclude: [] }])).toThrow(/the plan dispatches a fix-check: pass needs --fix-list, --hunks and --tests/);
-    // PR #3665 review: the batched reviewer reads each checklist by path, as the render CLI is given them, never by bare name.
+    // The batched reviewer receives every required checklist inline in its brief, never an off-checkout path.
     renderStage(light, 'specialists', texts, () => '');
-    expect(fs.readFileSync(light.readers[0]!.file!, 'utf8')).toContain(`Read each checklist at ${path.join(ROOT, 'review/specialists/testing.md')}, ${path.join(ROOT, 'review/specialists/red-team.md')} (tag each finding`);
+    const lightBrief = fs.readFileSync(light.readers[0]!.file!, 'utf8');
+    expect(lightBrief).toContain('Read each included checklist below (testing, cross-cutting) (tag each finding');
+    expect(lightBrief).toContain('## Required checklist: testing');
+    expect(lightBrief).toContain('## Required checklist: cross-cutting');
+    expect(lightBrief).not.toContain(path.join(ROOT, 'review/specialists/testing.md'));
   });
 
   test('a manifest render is byte for byte the render CLI\'s brief for the same slots', () => {
@@ -155,7 +213,7 @@ describe('the targeted-only read in the Capy pass program (GST-1598, GST-1607)',
     const ran = JSON.parse(plan.stdout).targeted.targeted_patch_id as string;
     sh("mkdir -p changelog.d && echo '- Each PR eval run now costs about $4.20.' > changelog.d/cost.md && git add -A && git commit -qm claim");
     const h = host(dir, env);
-    const res = await runPass(h, { base: 'main', out: path.join(dir, '.state/run/p1'), pass: 'td1p1', planFlags: ['--gate-tagged', '0', '--pass', '1', '--last', 'fix-check', '--fixed-below', '--range-base', read, '--targeted-ran', ran] });
+    const res = await runPass(h, { base: 'main', out: path.join(dir, '.state/run/p1'), pass: 'td1p1', planFlags: ['--gate-tagged', '0', '--pass', '2', '--last', 'full', '--range-base', read, '--targeted-ran', ran] });
     expect(res).toContain('NEXT: targeted');
     expect(h.creates.map(c => c.title)).toEqual(['ship td1p1 targeted']);
     expect(res).toContain('NEXT: judge');
@@ -237,10 +295,10 @@ describe('the Capy skill loader', () => {
 });
 
 
-describe('a scoped pass after a blocker fix (GST-619)', () => {
-  // Value: protects=the pass command accepts the scoped plan gstack-review-plan writes after a blocking fix, invoked as GEVA-2 ran it: the Red Team reviews the fix range, Step 11's voices still pending keep the whole branch, the fix-check is named outside the manifest for Step 3.5, and a resumed pass names it again; fails_when=pass refuses the scoped plan, stages the Red Team on the merge base, stages pending Step 11 voices on the range, drops the fix-check silently, or puts it in the manifest;
-  //   why_new=GEVA-82 on 1.91.379.0 hit BRIEF_RENDER_FAILED on every scoped pass and rendered briefs by hand; seam=none; no_claim=the fix-check's own brief
-  function scoped(flags: string[], explicitMergeBase = false) {
+describe('round 2 after a small blocker fix is a full pass in the manifest (GST-619, GST-3562 part 3)', () => {
+  // Value: protects=the pass command plans the full round 2 gstack-review-plan writes after a small blocking fix, invoked as GEVA-2 ran it: every reader is in the manifest (the full-effort Red Team, the native adversarial, the pending outside voice), no fix-check is named outside it, a resumed pass resumes them, and --diff-base reaches every reader; fails_when=pass plans a scoped step again, names a fix-check outside the manifest whose reply never reaches verify or judge, or a reader ignores --diff-base;
+  //   why_new=GST-3562 part 3 (Captain GStack Minder, 2026-11-24: the scoped pass's fix-check ran outside the pass record); GEVA-82 on 1.91.379.0 hit BRIEF_RENDER_FAILED on the scoped pass it replaces; seam=none; no_claim=what the readers find
+  function round2(flags: string[], diffBase?: 'merge' | 'range') {
     const { dir, env } = repo();
     const sh = (c: string) => { const r = spawnSync('bash', ['-c', c], { cwd: dir, env, encoding: 'utf8', timeout: 60_000 }); if (r.status !== 0) throw new Error(r.stderr); return r.stdout.trim(); };
     const mergeBase = sh('git merge-base main HEAD');
@@ -251,15 +309,15 @@ describe('a scoped pass after a blocker fix (GST-619)', () => {
     fs.mkdirSync(path.join(dir, '.state'), { recursive: true });
     fs.writeFileSync(path.join(dir, '.state/plan.md'), 'Check the plan items against the fix.\n');
     fs.writeFileSync(extras, JSON.stringify([{ name: 'plan', prompt_file: path.join(dir, '.state/plan.md') }]));
-    const args = ['pass', '--base', 'main', '--out', out, '--pass', 'p2', '--extras', extras, ...(explicitMergeBase ? ['--diff-base', mergeBase] : []), '--', '--pass', '1', '--last', 'full', '--pass1-depth', 'standard', '--fixed-blocking', ...flags, '--range-base', rangeBase.slice(0, 7)];
+    const args = ['pass', '--base', 'main', '--out', out, '--pass', 'p2', '--extras', extras, ...(diffBase ? ['--diff-base', diffBase === 'merge' ? mergeBase : rangeBase] : []), '--', '--pass', '1', '--last', 'full', '--pass1-depth', 'standard', '--fixed-blocking', ...flags, '--range-base', rangeBase.slice(0, 7)];
     const p = bin(dir, env, args);
     expect(p.status, p.stdout + p.stderr).toBe(0);
-    expect(p.stdout).toMatch(/^NEXT: scoped /m);
-    expect(p.stdout).toMatch(/^FIX_CHECK: planned effort=full \(Step 3\.5 runs it on its own; not in this manifest\)$/m);
+    expect(p.stdout).toMatch(/^NEXT: full .*never a scoped pass/m);
+    expect(p.stdout).not.toMatch(/^FIX_CHECK:/m);
     const mf = path.join(out, 'pass-manifest.json');
-    return { dir, env, args, mf, mergeBase, rangeBase, m: JSON.parse(fs.readFileSync(mf, 'utf8')) as Manifest };
+    return { dir, env, args, mf, mergeBase, rangeBase, stdout: p.stdout, m: JSON.parse(fs.readFileSync(mf, 'utf8')) as Manifest };
   }
-  const settle = (s: ReturnType<typeof scoped>, stage: string) => {
+  const settle = (s: ReturnType<typeof round2>, stage: string) => {
     if (stage !== 'specialists') expect(bin(s.dir, s.env, ['stage', '--manifest', s.mf, '--stage', stage]).status).toBe(0);
     const m = JSON.parse(fs.readFileSync(s.mf, 'utf8')) as Manifest;
     const reply = path.join(s.dir, '.state/reply.txt');
@@ -268,36 +326,28 @@ describe('a scoped pass after a blocker fix (GST-619)', () => {
     return JSON.parse(fs.readFileSync(s.mf, 'utf8')) as Manifest;
   };
 
-  test('GEVA-2\'s invocation: the Red Team reads the fix range, the pending Step 11 voices read the whole branch, and the fix-check is named outside the manifest', () => {
-    const s = scoped([]);
-    expect(s.m.next).toBe('scoped');
+  test('GEVA-2\'s invocation: every reader, the full-effort Red Team and the pending Step 11 voices included, is in the manifest, and no fix-check runs outside it', () => {
+    const s = round2([]);
+    expect(s.m.next).toBe('full');
     expect(s.m.diff_base).toBe(s.mergeBase);
-    expect(s.m.readers.map(r => [r.reader, r.diff_base ?? null])).toEqual([['red-team', s.rangeBase], ['adversarial-native', null], ['outside-voice', null], ['audit/plan', null]]);
-    settle(s, 'specialists');
-    const m = settle(s, 'red-team');
-    const redTeam = fs.readFileSync(m.readers.find(r => r.reader === 'red-team')!.file!, 'utf8');
-    expect(redTeam).toContain(s.rangeBase);
-    expect(redTeam).not.toContain(s.mergeBase);
-    expect(bin(s.dir, s.env, ['stage', '--manifest', s.mf, '--stage', 'voices']).status).toBe(0);
-    const voices = JSON.parse(fs.readFileSync(s.mf, 'utf8')) as Manifest;
-    const outsideBrief = voices.readers.find(r => r.reader === 'outside-voice')!.file!;
-    expect(fs.readFileSync(outsideBrief, 'utf8')).toContain(`The supplied branch diff is the file ${path.join(path.dirname(outsideBrief), 'outside-voice.diff')} `);
-    expect(fs.readFileSync(path.join(path.dirname(outsideBrief), 'outside-voice.diff'), 'utf8')).toContain('+export const v1 = 1;');
+    expect(s.m.readers.map(r => [r.reader, r.diff_base ?? null])).toEqual([['specialist-batched', null], ['red-team', null], ['adversarial-native', null], ['outside-voice', null], ['audit/plan', null]]);
+    expect(s.m.readers.find(r => r.reader === 'red-team')).toMatchObject({ effort: 'full' });
+    expect(s.m.readers.find(r => r.reader === 'red-team')!.exclude).toBeUndefined();
     const again = bin(s.dir, s.env, s.args);
     expect(again.status, again.stdout + again.stderr).toBe(0);
-    expect(again.stdout).toMatch(/^FIX_CHECK: planned effort=full /m);
-    expect(again.stdout).toContain('readers=4 resumed');
+    expect(again.stdout).not.toMatch(/^FIX_CHECK:/m);
+    expect(again.stdout).toContain(`readers=${s.m.readers.length} resumed`);
   }, 120_000);
 
-  test('after Step 11 ran (--adversarial-ran), the whole scoped pass reads the fix range', () => {
-    const s = scoped(['--adversarial-ran']);
+  test('after Step 11 ran (--adversarial-ran), the driver\'s --diff-base RANGE_BASE stages every reader on the fix range, the native adversarial included', () => {
+    const s = round2(['--adversarial-ran'], 'range');
     expect(s.m.diff_base).toBe(s.rangeBase);
-    expect(s.m.readers.map(r => [r.reader, r.diff_base ?? null])).toEqual([['red-team', s.rangeBase], ['adversarial-native', null], ['audit/plan', null]]);
+    expect(s.m.readers.map(r => [r.reader, r.diff_base ?? null])).toEqual([['specialist-batched', null], ['red-team', null], ['adversarial-native', null], ['outside-voice', null], ['audit/plan', null]]);
   }, 120_000);
 
-  // Value: protects=an explicit --diff-base reaches every reader, the Red Team included; fails_when=a scoped pass asked to read the whole branch still stages its Red Team on the fix range; why_new=GST-738 (outside voice); seam=none; no_claim=none
-  test('an explicit --diff-base widens the scoped Red Team too (GST-738)', () => {
-    const s = scoped([], true);
+  // Value: protects=an explicit --diff-base reaches every reader, the Red Team included; fails_when=a round 2 asked to read the whole branch still stages its Red Team on the fix range; why_new=GST-738 (outside voice); seam=none; no_claim=none
+  test('an explicit --diff-base on the merge base widens the Red Team too (GST-738)', () => {
+    const s = round2([], 'merge');
     expect(s.m.diff_base).toBe(s.mergeBase);
     const m = settle(s, 'specialists') && settle(s, 'red-team');
     const redTeam = fs.readFileSync(m.readers.find(r => r.reader === 'red-team')!.file!, 'utf8');
@@ -305,23 +355,29 @@ describe('a scoped pass after a blocker fix (GST-619)', () => {
   }, 120_000);
 });
 
-describe('the read-only final review reads the whole PR diff (GST-3562 A)', () => {
-  // Value: protects=the read-only final review of a PR at its round cap is staged on the merge base even when the driver passes the fix range as --diff-base, and the pass says no fix round follows; fails_when=the dispatcher honors --diff-base on that plan, or prints no READ_ONLY line;
-  //   why_new=#4741 round-1 second-model finding (the driver sends RANGE_BASE on every full repeat); seam=none; no_claim=the edit guard's prose is followed
-  test('an explicit --diff-base on the fix range is ignored and the whole branch is reviewed', () => {
+describe('two-round PR history hard cap blocks a third automated full dispatch even without local branch state', () => {
+  test('1 prior full round + 1 finished pass in this run refuses a third full dispatch with PR_ROUND_CAP', () => {
     const { dir, env } = repo();
     const sh = (c: string) => { const r = spawnSync('bash', ['-c', c], { cwd: dir, env, encoding: 'utf8', timeout: 60_000 }); if (r.status !== 0) throw new Error(r.stderr); return r.stdout.trim(); };
-    const mergeBase = sh('git merge-base main HEAD');
     const rangeBase = sh('git rev-parse HEAD');
     sh('for i in $(seq 1 24); do echo "export const f$i = $i;" >> src/fix.ts; done && git add -A && git commit -qm "fix: pre-landing review fixes"');
     const out = path.join(dir, '.state/run/p2');
     const p = bin(dir, env, ['pass', '--base', 'main', '--out', out, '--pass', 'p2', '--diff-base', rangeBase, '--', '--prior-rounds', '1', '--prior-full', '1', '--pass', '1', '--last', 'full', '--pass1-depth', 'standard', '--fixed-blocking', '--adversarial-ran', '--range-base', rangeBase.slice(0, 7)]);
-    expect(p.status, p.stdout + p.stderr).toBe(0);
-    expect(p.stdout).toMatch(/^NEXT: full \(read-only final review \(R51\)/m);
-    expect(p.stdout).toContain(`READ_ONLY: the final review reads the whole PR diff from the merge base (--diff-base ${rangeBase} ignored); no fix round follows it`);
-    const m = JSON.parse(fs.readFileSync(path.join(out, 'pass-manifest.json'), 'utf8')) as Manifest;
-    expect(m.diff_base).toBe(mergeBase);
-    expect(m.readers.every(r => (r.diff_base ?? m.diff_base) === mergeBase)).toBe(true);
+    expect(p.status, p.stdout + p.stderr).toBe(3);
+    expect(p.stdout).toMatch(/^NEXT: stop \(PR_ROUND_CAP:/m);
+    expect(fs.existsSync(path.join(out, 'pass-manifest.json'))).toBe(false);
+  }, 120_000);
+
+  test('a fresh worker run on a PR whose two full rounds are already spent refuses dispatch with PR_ROUND_CAP', () => {
+    const { dir, env } = repo();
+    const sh = (c: string) => { const r = spawnSync('bash', ['-c', c], { cwd: dir, env, encoding: 'utf8', timeout: 60_000 }); if (r.status !== 0) throw new Error(r.stderr); return r.stdout.trim(); };
+    const oldHead = sh('git rev-parse HEAD');
+    sh('echo "export const later = 1;" >> src/fix.ts && git add -A && git commit -qm "fix: change after the last round"');
+    const out = path.join(dir, '.state/run/p1');
+    const p = bin(dir, env, ['pass', '--base', 'main', '--out', out, '--pass', 'p1', '--diff-base', oldHead, '--', '--prior-rounds', '2', '--prior-full', '2']);
+    expect(p.status, p.stdout + p.stderr).toBe(3);
+    expect(p.stdout).toMatch(/^NEXT: stop \(PR_ROUND_CAP:/m);
+    expect(fs.existsSync(path.join(out, 'pass-manifest.json'))).toBe(false);
   }, 120_000);
 });
 
@@ -514,22 +570,31 @@ describe('every checklist a plan names is a file its reader can open (#4410)', (
   const design = path.join(ROOT, 'review/design-checklist.md');
   const render = (args: string[]) => spawnSync(path.join(BIN, 'gstack-review-dispatch'), ['render', ...args, '--out', tmp('rp-design-'), '--diff-base', SHA, '--stack', 'node', '--test-fw', 'unknown'], { encoding: 'utf8', timeout: 30_000 });
 
-  test('the batched reader reads every specialist checklist from an existing file, design from review/design-checklist.md', () => {
+  test('the batched reader embeds every specialist checklist from an existing file, design from review/design-checklist.md', () => {
     const m = manifest([{ role: 'specialist', name: 'batched', effort: 'medium', exclude: [], checklists: [...SPECIALISTS, 'red-team'] }]);
     renderStage(m, 'specialists', texts, () => '');
-    const listed = fs.readFileSync(m.readers[0]!.file!, 'utf8').match(/Read each checklist at (.*?) \(tag each finding/)![1]!.split(', ');
-    expect(listed).toHaveLength(SPECIALISTS.length + 1);
-    expect(listed).toContain(design);
-    expect(listed.filter(f => !fs.existsSync(f))).toEqual([]);
+    const brief = fs.readFileSync(m.readers[0]!.file!, 'utf8');
+    const headings = [...brief.matchAll(/^## Required checklist: (.+)$/gm)].map(hit => hit[1]!);
+    expect(headings).toHaveLength(SPECIALISTS.length + 1);
+    expect(headings).toContain('design');
+    expect(brief).toContain(fs.readFileSync(design, 'utf8').trim());
+    expect(brief).not.toContain(design);
   });
 
-  test('a lone design specialist and the render CLI read the same file', () => {
+  test('a lone design specialist and the render CLI embed the same design checklist', () => {
     const m = manifest([spec('design')]);
     renderStage(m, 'specialists', texts, () => '');
-    expect(fs.readFileSync(m.readers[0]!.file!, 'utf8')).toContain(design);
+    const designBody = fs.readFileSync(design, 'utf8').trim();
+    const manifestBrief = fs.readFileSync(m.readers[0]!.file!, 'utf8');
+    expect(manifestBrief).toContain('## Required checklist: design');
+    expect(manifestBrief).toContain(designBody);
+    expect(manifestBrief).not.toContain(design);
     const batched = render(['--role', 'specialist-batched', '--checklists', 'design,red-team']);
     expect(batched.status, batched.stderr).toBe(0);
     const lone = render(['--role', 'specialist', '--name', 'design']);
     expect(lone.status, lone.stderr).toBe(0);
+    const loneBrief = fs.readFileSync(/file=(\S+)/.exec(lone.stdout)![1]!, 'utf8');
+    expect(loneBrief).toContain(designBody);
+    expect(loneBrief).not.toContain(design);
   });
 });

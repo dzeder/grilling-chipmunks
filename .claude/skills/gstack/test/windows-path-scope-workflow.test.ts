@@ -23,7 +23,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { parseWorkflow } from '../lib/pregate/workflows';
-import { collectFreeTestFiles, curateWindowsSafe } from '../scripts/test-free-shards';
+import { collectFreeTestFiles, curateWindowsSafe, parseCliOptions, TREE_MUTATING } from '../scripts/test-free-shards';
 
 const ROOT = path.resolve(import.meta.dir, '..');
 const read = (rel: string) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -160,7 +160,7 @@ describe('Windows Setup E2E runs by install path', () => {
     expect(scope['runs-on']).toBe('ubuntu-24.04');
     expect(scope.steps[0].with).toEqual({ 'fetch-depth': 2, 'persist-credentials': false });
     const windowsJobs = Object.keys(setupE2e.jobs).filter(name => name !== 'windows-scope' && name !== 'trunk-dynamic-ci');
-    expect(windowsJobs).toEqual(['windows-setup', 'windows-setup-recovery', 'windows-setup-cso', 'held-install-journey', 'held-install-trial', 'held-install-later-release']);
+    expect(windowsJobs).toEqual(['windows-setup', 'windows-setup-recovery', 'held-install-journey', 'held-install-trial', 'held-install-later-release']);
     for (const name of windowsJobs) {
       expect([name, setupE2e.jobs[name]['runs-on'], setupE2e.jobs[name].needs, setupE2e.jobs[name].if])
         .toEqual([name, 'windows-latest', 'windows-scope', "needs.windows-scope.outputs.install == 'true'"]);
@@ -215,8 +215,19 @@ describe('the path-scoped Windows shard on pull requests', () => {
     expect(shard.steps[0].with).toEqual({ 'persist-credentials': false });
     const run = shard.steps.find((s: any) => s.name === 'Run the scoped Windows-safe test files');
     expect(run.env.FILES).toBe('${{ inputs.files || needs.windows-scope.outputs.files }}');
+    expect(run.env.GSTACK_FREE_JOBS).toBe('1');
     expect(run.env.GSTACK_FREE_RETRY_FLAKY).toBe('1');
-    expect(run.run).toContain('bun run scripts/test-free-shards.ts --files-from "$RUNNER_TEMP/windows-scoped-files.txt"');
+    const cmdLine = run.run.split('\n').find((line: string) => line.includes('scripts/test-free-shards.ts'));
+    expect(cmdLine).toBe('bun run scripts/test-free-shards.ts --files-from "$RUNNER_TEMP/windows-scoped-files.txt" --wall-timeout 900');
+    const cliArgs = cmdLine.trim().split(/\s+/).slice(3).map((token: string) => token.replace(/^"|"$/g, ''));
+    const parsed = parseCliOptions(cliArgs);
+    expect(parsed.filesFrom).toBe('$RUNNER_TEMP/windows-scoped-files.txt');
+    expect(parsed.wallTimeoutExplicit).toBe(true);
+    expect(parsed.wallTimeoutMs).toBe(900_000);
+    const { safe } = curateWindowsSafe(collectFreeTestFiles(ROOT), ROOT);
+    const exclusivePhases = safe.some(file => file in TREE_MUTATING) ? 1 : 0;
+    expect(exclusivePhases).toBe(0);
+    expect((2 + exclusivePhases) * parsed.wallTimeoutMs).toBeLessThanOrEqual((shard['timeout-minutes'] - 5) * 60_000);
     expect(scoped.jobs['windows-scoped-tests'].needs).toEqual(['windows-scope', 'windows-scoped-shard']);
   });
 
